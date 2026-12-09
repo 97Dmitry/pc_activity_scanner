@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/97Dmitry/pc_activity_scanner"
 
 [dependencies]
-eframe = { version = "=0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "=0.38.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "x11", "wayland"] }
 egui_extras = "=0.37.0"
 sysinfo = "=0.37.2"
 serde = { version = "1.0", features = ["derive"] }
