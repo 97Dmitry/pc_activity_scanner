@@ -35,6 +35,12 @@ Process lifetime identities use native creation time, with no elevation.
 1. **Live overview.** Open the app and see total CPU, used/total memory, total RX/TX rate and a sorted process table. The UI must remain responsive while sampling runs in worker threads.
 2. **Explore usage.** Search original process names, paths and PIDs before grouping same-name matches. Grouping by name is enabled at startup and after resetting filters. Apply activity/network/CPU/RAM thresholds to the resulting rows or groups. Basic mode shows CPU/RAM/network and I/O rates; detailed mode adds GPU, memory details and session totals. Same-name groups expand to members. The separate tree mode uses verified parent lifetimes; filtered or exited parents are not reinserted. Expanded CSV rows carry row_kind/depth and must not be double-summed. Sort by clicking any metric header and flip direction by clicking again. Export exactly the visible, sorted results to CSV without spreadsheet formula injection or overwriting existing files. Reuse filtered/sorted rows until the snapshot or view inputs change.
 3. **Close-to-tray.** Settings include `close_to_tray`; if a tray is available, a close request hides the window without terminating sampling. The tray menu allows restoring the window or quitting explicitly. If the tray cannot initialize, closing terminates normally and the settings page explains why.
+   A left double-click on this application's icon hides a visible, non-minimized
+   window without stopping collection, regardless of `close_to_tray`. A hidden
+   or minimized window is restored and focused. Use native Windows double-clicks;
+   Linux StatusNotifier hosts must deliver two primary activations within 500 ms,
+   consumed as a pair. A single activation never toggles. Right-click retains
+   the menu; explicit Quit takes precedence over toggling.
 4. **Opt-in privileged network sampling.** Installing NetHogs is optional. Enabling it may open the system Polkit dialog; cancelling leaves metric unavailable and shows a diagnostic. A child monitor must be stopped when disabled or when exiting. No shell command interpolation.
 5. **Configuration.** Settings persist in the user's OS configuration directory as JSON. Replacement uses a unique temporary file in the same directory and preserves the previous file until replacement succeeds. Invalid polling intervals normalize to a safe default. GUI supports 1, 2, 5 seconds.
 6. **Predictable resource accounting.** Consume every queued NetHogs frame once, even when process polling is slower than its two-second capture period. Bound the pending queue at 256 frames; discard oldest frames on overflow and report the gap in metric status. Key totals by `(pid, UTC start, native creation token)` so same-second PID reuse cannot inherit session totals. NetHogs itself supplies only PID estimates: require a current exact lifetime and birth before the entire actual frame; young/unverified processes remain unknown. The short live chart has at most 120 samples. Persistent history uses 30-second weighted-average/peak buckets in a local SQLite database, independently of GUI repainting. Pause halts CPU/process collection; NetHogs/NVIDIA continue independently. On resume, global network speed uses the actual interval including the pause. Stopping NetHogs must not wait for helper exit on the GUI thread; callbacks from an old session cannot overwrite a newer session.
@@ -109,14 +115,29 @@ all host logical processors. The grid virtualizes rows and caps snapshots at
 are unknown. Per-core persistence is intentionally omitted to keep storage bounds;
 the existing bounded host CPU chart remains available.
 
-Thermal sampling runs on a separate five-second worker with at most256 rows.
+Thermal sampling runs on a separate five-second worker with at most 256 rows.
+The «Температуры» tab groups identified sensors by component, keeps unknown
+sensors separate and distinguishes temperatures from transition counters.
 Linux uses named hwmon/thermal sensors and deduplicated Intel thermal transition
 counters, when exported. Windows uses labelled PDH ACPI-zone Kelvin values and
 existing NVIDIA temperature/explicit thermal flags. ACPI zones are not called
 CPU temperature. NVIDIA generic hardware slowdown is not thermal evidence.
 Unavailable/unsupported values stay unknown; stale snapshots are hidden after
-12seconds. No automatic driver/tool installation or elevation. Driver CLI calls
-have three-second deadlines and256-KiB output limits; GUI never waits for them.
+12 seconds. No automatic driver/tool installation or elevation. Driver CLI calls
+have three-second deadlines and 256-KiB output limits; GUI never waits for them.
+
+Acceptance criteria for «Температуры» (0.7.0):
+
+- The tab is reachable at 960×600. A long list scrolls; hovering a sensor
+  reveals its full name, identifier and source. Overview does not duplicate it.
+- Group by known source/driver, never by free-form sensor label. Show only
+  populated groups: CPU, GPU, storage, RAM, board, other sensors, zones and
+  CPU transitions. ACPI stays in zones even when the label mentions CPU.
+- Show °C to one decimal, missing values as «—», and distinguish waiting for
+  the first sample from a fresh sample with no temperatures. Preserve actual
+  zero counts. Events are interval counts, never °C or active throttle flags.
+- A sample aged exactly 12 s remains visible. Any greater age, including during
+  pause, hides all values until a fresh snapshot arrives.
 
 
 Notification rules are explicitly enabled in settings; desktop delivery is a

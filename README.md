@@ -1,7 +1,7 @@
 # PC Activity Scanner
 
-> Версия 0.6.0: диски, GPU/VRAM Windows, дерево процессов, подробная память,
-> соединения, логические CPU, датчики и уведомления. Источники и границы проверки —
+> Версия 0.7.0: отдельная вкладка «Температуры» и управление окном двойным
+> кликом по значку в трее. Источники и границы проверки метрик —
 > в [отчёте](docs/RESOURCE_VERIFICATION.md).
 
 Локальный монитор процессов на Rust/egui для Windows и Linux. Показывает нагрузку
@@ -26,8 +26,8 @@ CPU, память и общий сетевой трафик; доступные 
 
 | Система | Файл |
 |---|---|
-| Windows 11 x64 | `pc_activity_scanner-v0.6.0-windows-x86_64.exe` |
-| Linux x86_64 | `pc_activity_scanner-v0.6.0-linux-x86_64` |
+| Windows 11 x64 | `pc_activity_scanner-v0.7.0-windows-x86_64.exe` |
+| Linux x86_64 | `pc_activity_scanner-v0.7.0-linux-x86_64` |
 | Контрольные суммы | `SHA256SUMS.txt` |
 
 Rust для запуска не требуется. Windows-сборка запускается двойным кликом.
@@ -37,19 +37,19 @@ Ubuntu/Kubuntu:
 ```bash
 sudo apt update
 sudo apt install libx11-6 libxcb-render0 libxcb-shape0 libxcb-xfixes0 libxkbcommon0 libwayland-client0 libgl1 libegl1 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0
-chmod +x pc_activity_scanner-v0.6.0-linux-x86_64
-./pc_activity_scanner-v0.6.0-linux-x86_64
+chmod +x pc_activity_scanner-v0.7.0-linux-x86_64
+./pc_activity_scanner-v0.7.0-linux-x86_64
 ```
 
 Также доступны комплекты с программой, README и лицензией:
-`pc-activity-scanner-v0.6.0-windows-x86_64.zip` и
-`pc-activity-scanner-v0.6.0-linux-x86_64.tar.gz`.
+`pc-activity-scanner-v0.7.0-windows-x86_64.zip` и
+`pc-activity-scanner-v0.7.0-linux-x86_64.tar.gz`.
 **Source code** внизу списка — исходники, а не готовые программы.
 
-Релизы выходят по версиям (`v0.6.0`, `v0.2.1`, …), после успешных проверок и
+Релизы выходят по версиям (`v0.7.0`, `v0.6.0`, …), после успешных проверок и
 сборок обеих ОС. Обычный push в `main` запускает CI без публикации snapshot.
 Бинарники не подписаны; известные ограничения и объём проверок указаны в
-[описании релиза](docs/releases/v0.6.0.md). Порядок публикации —
+[описании релиза](docs/releases/v0.7.0.md). Порядок публикации —
 [RELEASING.md](docs/RELEASING.md).
 
 ## Windows: сеть и автозапуск
@@ -111,6 +111,9 @@ chmod +x pc_activity_scanner-v0.6.0-linux-x86_64
   первая общая сетевая скорость усредняется за весь интервал, включая паузу.
 - В настройках доступны интервалы 1/2/5 секунд и закрытие в трей. Если трей
   недоступен, закрытие окна завершает программу. Кнопка «Выход» завершает её явно.
+- Двойной клик левой кнопкой по значку в трее скрывает окно или возвращает
+  скрытое и свёрнутое окно. Мониторинг продолжается. В Linux оболочка должна
+  передавать оба нажатия; если она их перехватывает, используйте меню трея.
 
 ## Какие метрики доступны
 
@@ -154,7 +157,7 @@ root и быть защищены от записи другими пользо�
 
 ```bash
 sudo apt install nethogs policykit-1
-sudo install -D -o root -g root -m 0755 pc_activity_scanner-v0.6.0-linux-x86_64 /usr/local/bin/pc-activity-scanner
+sudo install -D -o root -g root -m 0755 pc_activity_scanner-v0.7.0-linux-x86_64 /usr/local/bin/pc-activity-scanner
 pc-activity-scanner
 ```
 
@@ -257,7 +260,7 @@ Windows не даёт удалённый адрес. Список обновля
 рисует только видимые ряды; неизвестные интервалы остаются `—`. Это не карта
 физических ядер. Процент процесса по-прежнему нормализован по всему хосту.
 
-«Температуры и thermal-состояния» показывает датчик/устройство и доступные
+Вкладка «Температуры» группирует датчики по комплектующим и показывает доступные
 значения: Linux hwmon/thermal, Windows ACPI-зоны и штатный NVIDIA-инструмент,
 если он уже установлен. ACPI-зона не переименовывается в CPU. Троттлинг GPU
 показывается по явным NVIDIA thermal-флагам; Linux thermal counters показывают

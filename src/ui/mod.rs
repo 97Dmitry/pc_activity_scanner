@@ -1,6 +1,7 @@
 //! Pure presentation helpers; no sampling, persistence or subprocess control.
 pub mod history;
 pub mod table;
+pub mod temperatures;
 use crate::model::{Snapshot, format_bytes, format_rate};
 use eframe::egui;
 use std::collections::VecDeque;
@@ -107,26 +108,6 @@ pub fn live_summary(ui: &mut egui::Ui, snap: &Snapshot) {
                     }
                 });
             });
-        });
-    egui::CollapsingHeader::new("Температуры и thermal-состояния")
-        .show(ui, |ui| {
-            ui.label(&snap.thermal.status);
-            let Some(updated) = snap.thermal.updated_at.filter(|at| at.elapsed().as_secs() <= 12) else {
-                ui.label("Свежий источник температур недоступен. Отсутствие показателя не равно нулю."); return;
-            };
-            ui.small(format!("Обновлено {:.1} с назад. Thermal-события — за последний интервал источника, не доказательство текущего троттлинга.", updated.elapsed().as_secs_f64()));
-            egui::ScrollArea::vertical().id_salt("thermal-rows").max_height(200.0).show_rows(ui, 26.0, snap.thermal.readings.len(), |ui, visible| {
-                egui::Grid::new("thermal-grid").striped(true).show(ui, |ui| {
-                    for row in &snap.thermal.readings[visible] {
-                        ui.label(&row.label).on_hover_text(format!("{}\n{}", row.id, row.source));
-                        ui.monospace(row.celsius.map_or_else(|| "—".into(), |v| format!("{v:.1} °C")));
-                        ui.label(match row.throttled { Some(true) => "Thermal flag: активен", Some(false) => "Thermal flag: неактивен", None => "Thermal flag: —" });
-                        ui.label(row.thermal_events.map_or_else(|| "Новые thermal-события: —".into(), |v| format!("Новые thermal-события: {v}")));
-                        ui.end_row();
-                    }
-                });
-            });
-            ui.small("ACPI-зона не обязательно CPU. Высокая температура или низкая частота сами по себе не объявляются троттлингом.");
         });
     egui::CollapsingHeader::new("Накопители: физическая активность")
         .show(ui, |ui| {

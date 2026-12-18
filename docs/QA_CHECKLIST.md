@@ -31,6 +31,9 @@ This project is not declared production-ready until the following pass on actual
 - [ ] Change polling 1/2/5 seconds; reload persisted settings after restart.
 - [ ] Close-to-tray ON: window hides and sampling continues; restore menu reopens; Quit terminates.
 - [ ] Close-to-tray OFF: window close exits the app; no invisible background process remains.
+- [ ] With either setting, double-click the tray icon to hide, then restore and
+  focus. Check minimized restore, continued sampling, single click, right-click
+  menu and Quit on Windows and a Linux host forwarding primary activations.
 - [ ] Tray unavailable: app still exits on close; settings provide a useful message.
 - [ ] Pause and resume with process churn; no spurious spikes.
 - [ ] NetHogs at 5-second polling: all two-second frames contribute to session totals. A pause longer than 8.5 minutes reports dropped frames; totals are then incomplete estimates.
@@ -154,7 +157,8 @@ This project is not declared production-ready until the following pass on actual
 
 ## Extended resources / stage 7
 
-- [ ] Verify sensor/device label and units; an ACPI zone is never renamed CPU.
+- [ ] On «Температуры», verify component groups, sensor labels and °C units;
+  ACPI zones stay separate from CPU. Pause until readings expire and resume.
   Unavailable/unsupported/analog-with-unknown-unit inputs remain unknown.
 - [ ] Compare NVIDIA temperature with the same native tool. Only explicit
   thermal slowdown flags produce current thermal state; generic power-related
