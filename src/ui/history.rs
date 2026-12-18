@@ -8,13 +8,12 @@ use eframe::egui;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-pub const GPU: egui::Color32 = egui::Color32::from_rgb(178, 153, 248);
+pub const GPU: egui::Color32 = super::COLORS[1];
 pub const NETWORK: egui::Color32 = egui::Color32::from_rgb(95, 211, 163);
-const APP_COLORS: [egui::Color32; 4] = [ACCENT, RAM, GPU, NETWORK];
+const APP_COLORS: [egui::Color32; 4] = super::COLORS;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HistoryMode {
-    Overview,
     Applications,
     Compare,
 }
@@ -29,6 +28,7 @@ enum Ranking {
 enum Metric {
     Cpu,
     Ram,
+    RamPercent(u64),
     Gpu,
     Download,
     Upload,
@@ -38,6 +38,10 @@ impl Metric {
         match self {
             Self::Cpu => p.cpu_avg,
             Self::Ram => p.ram_avg,
+            Self::RamPercent(total) => p
+                .ram_avg
+                .filter(|_| total > 0 && p.ram_observed_secs > 0.)
+                .map(|v| 100. * v / total as f64),
             Self::Gpu => p.gpu_avg,
             Self::Download => p.down_bps,
             Self::Upload => p.up_bps,
@@ -46,14 +50,14 @@ impl Metric {
     fn observed(self, point: &HistoryPoint) -> f64 {
         match self {
             Self::Cpu => point.cpu_observed_secs,
-            Self::Ram => point.ram_observed_secs,
+            Self::Ram | Self::RamPercent(_) => point.ram_observed_secs,
             Self::Gpu => point.gpu_observed_secs,
             Self::Download | Self::Upload => point.network_observed_secs,
         }
     }
     fn format(self, value: f64) -> String {
         match self {
-            Self::Cpu | Self::Gpu => format!("{value:.1}%"),
+            Self::Cpu | Self::Gpu | Self::RamPercent(_) => format!("{value:.1}%"),
             Self::Ram => format_bytes(value.max(0.0) as u64),
             Self::Download | Self::Upload => format_rate(Some(value)),
         }
@@ -123,7 +127,6 @@ impl HistoryUi {
         let ids = match mode {
             HistoryMode::Applications => self.selected.into_iter().collect(),
             HistoryMode::Compare => self.compare.clone(),
-            HistoryMode::Overview => vec![],
         };
         let intent = QueryIntent {
             seconds: self.seconds,
@@ -322,15 +325,21 @@ impl HistoryUi {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 match mode {
-                    HistoryMode::Overview => self.overview(ui, &view.data),
-                    HistoryMode::Applications => self.applications(ui, &view.data, false),
+                    HistoryMode::Applications => {
+                        super::card().show(ui,|ui|self.overview(ui,&view.data));
+                        ui.add_space(10.);
+                        super::card().show(ui,|ui|{
+                            ui.heading("Активность приложений");
+                            self.applications(ui,&view.data,false);
+                        });
+                    }
                     HistoryMode::Compare => self.comparison(ui, &view.data),
                 }
                 egui::CollapsingHeader::new("Дополнительные измерения: I/O, GPU и память")
                     .show(ui, |ui| {
                         ui.small("Среднее и пик относятся только к указанному времени покрытия. Пустой показатель не равен нулю.");
                         for app in &view.data.applications {
-                            if !app.metrics.is_empty() && (mode == HistoryMode::Overview || self.selected == Some(app.id) || self.compare.contains(&app.id)) {
+                            if !app.metrics.is_empty() && (mode == HistoryMode::Applications || self.compare.contains(&app.id)) {
                                 ui.strong(&app.name);
                                 extra_metrics(ui, ("app-extra", app.id), &app.metrics);
                             }
@@ -350,7 +359,13 @@ impl HistoryUi {
     }
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.strong("Период:");
+            for (seconds, label) in [(3600, "За час"), (86400, "За сутки"), (604800, "За неделю")]
+            {
+                if super::choice(ui, self.seconds == seconds, label).clicked() {
+                    self.seconds = seconds;
+                    self.invalidate();
+                }
+            }
             egui::ComboBox::from_id_salt("history-period")
                 .selected_text(duration(self.seconds as f64))
                 .show_ui(ui, |ui| {
@@ -413,116 +428,145 @@ impl HistoryUi {
     }
     fn overview(&mut self, ui: &mut egui::Ui, data: &HistoryData) {
         ui.heading("Ресурсы за период");
-        ui.label(egui::RichText::new("Средние значения по интервалам. Пробелы на графиках означают отсутствие измерений.").small().color(MUTED));
-        let lines = [ChartLine {
+        let mut lines = vec![ChartLine {
+            metric: Metric::Cpu,
             name: "CPU",
             points: &data.systems,
             color: ACCENT,
         }];
+        if data.systems.iter().any(|p| p.gpu_avg.is_some()) {
+            lines.push(ChartLine {
+                metric: Metric::Gpu,
+                name: "GPU",
+                points: &data.systems,
+                color: GPU,
+            });
+        }
+        if data.ram_total_bytes > 0 {
+            lines.push(ChartLine {
+                metric: Metric::RamPercent(data.ram_total_bytes),
+                name: "Память",
+                points: &data.systems,
+                color: super::COLORS[2],
+            });
+        }
+        ui.horizontal(|ui| {
+            for l in &lines {
+                ui.colored_label(l.color, l.name);
+            }
+        });
         plot(
             ui,
-            "CPU",
+            "Загрузка",
             &lines,
             Metric::Cpu,
             &self.query,
             &mut self.pending_zoom,
             150.0,
         );
-        ui.label(
-            egui::RichText::new(format!(
-                "Установлено памяти: {}",
-                format_bytes(data.ram_total_bytes)
-            ))
-            .small()
-            .color(MUTED),
-        );
-        plot(
-            ui,
-            "Оперативная память",
-            &[ChartLine {
-                name: "RAM",
-                points: &data.systems,
-                color: RAM,
-            }],
-            Metric::Ram,
-            &self.query,
-            &mut self.pending_zoom,
-            130.0,
-        );
-        ui.columns(2, |cols| {
-            plot(
-                &mut cols[0],
-                "Получение",
-                &[ChartLine {
-                    name: "Получение",
-                    points: &data.systems,
-                    color: NETWORK,
-                }],
-                Metric::Download,
-                &self.query,
-                &mut self.pending_zoom,
-                110.0,
-            );
-            plot(
-                &mut cols[1],
-                "Отправка",
-                &[ChartLine {
-                    name: "Отправка",
-                    points: &data.systems,
-                    color: NETWORK,
-                }],
-                Metric::Upload,
-                &self.query,
-                &mut self.pending_zoom,
-                110.0,
-            );
-        });
-        ui.add_space(12.0);
-        ui.heading("Приложения с наибольшим вкладом CPU");
-        let mut apps: Vec<_> = data
-            .applications
-            .iter()
-            .filter(|a| a.cpu_seconds.is_some())
-            .collect();
-        apps.sort_by(|a, b| {
-            b.cpu_seconds
-                .unwrap_or(-1.0)
-                .total_cmp(&a.cpu_seconds.unwrap_or(-1.0))
-        });
-        let total = apps.iter().filter_map(|a| a.cpu_seconds).sum::<f64>();
-        for app in apps.iter().take(5) {
-            ui.horizontal(|ui| {
-                ui.add_sized([190.0, 22.0], egui::Label::new(&app.name).truncate())
-                    .on_hover_text(&app.executable);
-                ui.add(
-                    egui::ProgressBar::new(if total > 0.0 {
-                        (app.cpu_seconds.unwrap_or(0.0) / total) as f32
-                    } else {
-                        0.0
-                    })
-                    .desired_width(180.0)
-                    .fill(ACCENT),
-                );
-                // Keep the value outside the fill: one text color cannot contrast
-                // with both the bright filled area and the dark empty area.
+        ui.collapsing(
+            "Память, трафик и вклад приложений",
+            |ui| {
                 ui.label(
                     egui::RichText::new(format!(
-                        "{:.1}% вклада",
-                        if total > 0.0 {
-                            app.cpu_seconds.unwrap_or(0.0) / total * 100.0
-                        } else {
-                            0.0
-                        }
+                        "Установлено памяти: {}",
+                        format_bytes(data.ram_total_bytes)
                     ))
-                    .strong(),
+                    .small()
+                    .color(MUTED),
                 );
-                ui.label(format!(
-                    "сред. {}   пик {}",
-                    super::format_pct(app.cpu_avg.map(|v| v as f32)),
-                    super::format_pct(app.cpu_peak.map(|v| v as f32))
-                ));
-            });
-        }
+                plot(
+                    ui,
+                    "Оперативная память",
+                    &[ChartLine {
+                        metric: Metric::Ram,
+                        name: "RAM",
+                        points: &data.systems,
+                        color: super::COLORS[2],
+                    }],
+                    Metric::Ram,
+                    &self.query,
+                    &mut self.pending_zoom,
+                    130.0,
+                );
+                ui.columns(2, |cols| {
+                    plot(
+                        &mut cols[0],
+                        "Получение",
+                        &[ChartLine {
+                            metric: Metric::Download,
+                            name: "Получение",
+                            points: &data.systems,
+                            color: NETWORK,
+                        }],
+                        Metric::Download,
+                        &self.query,
+                        &mut self.pending_zoom,
+                        110.0,
+                    );
+                    plot(
+                        &mut cols[1],
+                        "Отправка",
+                        &[ChartLine {
+                            metric: Metric::Upload,
+                            name: "Отправка",
+                            points: &data.systems,
+                            color: NETWORK,
+                        }],
+                        Metric::Upload,
+                        &self.query,
+                        &mut self.pending_zoom,
+                        110.0,
+                    );
+                });
+                ui.add_space(12.0);
+                ui.heading("Приложения с наибольшим вкладом CPU");
+                let mut apps: Vec<_> = data
+                    .applications
+                    .iter()
+                    .filter(|a| a.cpu_seconds.is_some())
+                    .collect();
+                apps.sort_by(|a, b| {
+                    b.cpu_seconds
+                        .unwrap_or(-1.0)
+                        .total_cmp(&a.cpu_seconds.unwrap_or(-1.0))
+                });
+                let total = apps.iter().filter_map(|a| a.cpu_seconds).sum::<f64>();
+                for app in apps.iter().take(5) {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([190.0, 22.0], egui::Label::new(&app.name).truncate())
+                            .on_hover_text(&app.executable);
+                        ui.add(
+                            egui::ProgressBar::new(if total > 0.0 {
+                                (app.cpu_seconds.unwrap_or(0.0) / total) as f32
+                            } else {
+                                0.0
+                            })
+                            .desired_width(180.0)
+                            .fill(ACCENT),
+                        );
+                        // Keep the value outside the fill: one text color cannot contrast
+                        // with both the bright filled area and the dark empty area.
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{:.1}% вклада",
+                                if total > 0.0 {
+                                    app.cpu_seconds.unwrap_or(0.0) / total * 100.0
+                                } else {
+                                    0.0
+                                }
+                            ))
+                            .strong(),
+                        );
+                        ui.label(format!(
+                            "сред. {}   пик {}",
+                            super::format_pct(app.cpu_avg.map(|v| v as f32)),
+                            super::format_pct(app.cpu_peak.map(|v| v as f32))
+                        ));
+                    });
+                }
+            },
+        );
     }
     fn applications(&mut self, ui: &mut egui::Ui, data: &HistoryData, comparing: bool) {
         ui.horizontal_wrapped(|ui| {
@@ -596,7 +640,7 @@ impl HistoryUi {
                 use egui_extras::{Column, TableBuilder};
                 TableBuilder::new(ui)
                     .id_salt("history-ranking-table")
-                    .striped(true)
+                    .striped(false)
                     .resizable(true)
                     .max_scroll_height(if comparing { 180.0 } else { 250.0 })
                     .column(Column::initial(210.0).at_least(170.0))
@@ -620,7 +664,7 @@ impl HistoryUi {
                         }
                     })
                     .body(|body| {
-                        body.rows(36.0, apps.len(), |mut row| {
+                        body.rows(42.0, apps.len(), |mut row| {
                             let app = apps[row.index()];
                             row.col(|ui| {
                                 let selected = if comparing {
@@ -740,6 +784,7 @@ impl HistoryUi {
                     });
                     if let Some(series) = data.series.iter().find(|s| s.application.id == id) {
                         let line = [ChartLine {
+                            metric: Metric::Cpu,
                             name: &app.name,
                             points: &series.points,
                             color: ACCENT,
@@ -757,6 +802,7 @@ impl HistoryUi {
                             ui,
                             "Оперативная память",
                             &[ChartLine {
+                                metric: Metric::Ram,
                                 name: &app.name,
                                 points: &series.points,
                                 color: RAM,
@@ -771,6 +817,7 @@ impl HistoryUi {
                                 &mut cols[0],
                                 "GPU",
                                 &[ChartLine {
+                                    metric: Metric::Gpu,
                                     name: &app.name,
                                     points: &series.points,
                                     color: GPU,
@@ -784,6 +831,7 @@ impl HistoryUi {
                                 &mut cols[1],
                                 "Получение",
                                 &[ChartLine {
+                                    metric: Metric::Download,
                                     name: &app.name,
                                     points: &series.points,
                                     color: NETWORK,
@@ -813,14 +861,6 @@ impl HistoryUi {
         }
     }
     fn comparison(&mut self, ui: &mut egui::Ui, data: &HistoryData) {
-        ui.heading("Сравнение приложений");
-        ui.label(
-            egui::RichText::new(
-                "Выберите до четырёх приложений. Цвет закреплён за позицией в списке.",
-            )
-            .small()
-            .color(MUTED),
-        );
         let missing: Vec<_> = self
             .compare
             .iter()
@@ -832,8 +872,6 @@ impl HistoryUi {
             self.invalidate();
             ui.label("Приложение без данных в этом периоде исключено из сравнения.");
         }
-        self.applications(ui, data, true);
-        ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
             for (metric, label) in [
                 (Metric::Cpu, "CPU"),
@@ -842,7 +880,9 @@ impl HistoryUi {
                 (Metric::Download, "Получение"),
                 (Metric::Upload, "Отправка"),
             ] {
-                ui.selectable_value(&mut self.compare_metric, metric, label);
+                if super::choice(ui, self.compare_metric == metric, label).clicked() {
+                    self.compare_metric = metric;
+                }
             }
         });
         let lines: Vec<_> = self
@@ -854,35 +894,85 @@ impl HistoryUi {
                     .iter()
                     .find(|s| s.application.id == *id)
                     .map(|s| ChartLine {
+                        metric: self.compare_metric,
                         name: &s.application.name,
                         points: &s.points,
                         color: APP_COLORS[i],
                     })
             })
             .collect();
-        ui.horizontal_wrapped(|ui| {
-            for line in &lines {
-                ui.colored_label(line.color, line.name);
+        super::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                for line in &lines {
+                    ui.colored_label(line.color, line.name);
+                }
+            });
+            if self.compare.is_empty() {
+                ui.add_space(25.0);
+                ui.label("Выберите до четырёх приложений в таблице ниже.");
+            } else {
+                plot(
+                    ui,
+                    "Ресурсы на одной временной шкале",
+                    &lines,
+                    self.compare_metric,
+                    &self.query,
+                    &mut self.pending_zoom,
+                    235.0,
+                );
             }
         });
-        if self.compare.is_empty() {
-            ui.add_space(25.0);
-            ui.label("Выберите приложения в таблице выше.");
-        } else {
-            plot(
-                ui,
-                "Ресурсы на одной временной шкале",
-                &lines,
-                self.compare_metric,
-                &self.query,
-                &mut self.pending_zoom,
-                235.0,
-            );
-        }
+        ui.add_space(10.);
+        super::card().show(ui, |ui| {
+            ui.heading(format!(
+                "Выбранные приложения   ·   {} из 4",
+                self.compare.len()
+            ));
+            let mut remove = None;
+            for (i, id) in self.compare.iter().enumerate() {
+                if let Some(app) = data.applications.iter().find(|app| app.id == *id) {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [ui.available_width() * 0.30, 36.],
+                            egui::Label::new(egui::RichText::new(&app.name).color(APP_COLORS[i]))
+                                .truncate(),
+                        )
+                        .on_hover_text(&app.executable);
+                        ui.label(format!(
+                            "CPU  {}",
+                            super::format_pct(app.cpu_avg.map(|v| v as f32))
+                        ));
+                        ui.label(format!(
+                            "Пик RAM  {}",
+                            super::format_optional_bytes(app.ram_peak)
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Убрать").clicked() {
+                                remove = Some(i);
+                            }
+                        });
+                    });
+                }
+            }
+            if let Some(i) = remove {
+                self.compare.remove(i);
+                self.invalidate();
+            }
+            if self.compare.is_empty() {
+                self.applications(ui, data, true);
+            } else {
+                ui.collapsing("Изменить выбор приложений", |ui| {
+                    self.applications(ui, data, true)
+                });
+            }
+        });
     }
 }
 
 struct ChartLine<'a> {
+    metric: Metric,
     name: &'a str,
     points: &'a [HistoryPoint],
     color: egui::Color32,
@@ -947,7 +1037,7 @@ fn segments(points: &[HistoryPoint], metric: Metric) -> Vec<Vec<(i64, f64)>> {
     result
 }
 fn axis_max(metric: Metric, values: impl Iterator<Item = f64>) -> f64 {
-    if matches!(metric, Metric::Cpu | Metric::Gpu) {
+    if matches!(metric, Metric::Cpu | Metric::Gpu | Metric::RamPercent(_)) {
         100.0
     } else {
         values
@@ -961,7 +1051,13 @@ fn hovered_point(points: &[HistoryPoint], cursor_time: i64) -> Option<&HistoryPo
     points.iter().find(|point| point.timestamp == bucket)
 }
 fn axis_time_format(span: i64) -> &'static str {
-    if span < 5 * 60 { "%H:%M:%S" } else { "%H:%M" }
+    if span > 86400 {
+        "%d.%m %H:%M"
+    } else if span < 5 * 60 {
+        "%H:%M:%S"
+    } else {
+        "%H:%M"
+    }
 }
 fn plot(
     ui: &mut egui::Ui,
@@ -975,9 +1071,10 @@ fn plot(
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.strong(title);
-        if let Some(last) = lines
-            .first()
-            .and_then(|l| l.points.iter().rev().find_map(|p| metric.value(p)))
+        if lines.len() == 1
+            && let Some(last) = lines
+                .first()
+                .and_then(|l| l.points.iter().rev().find_map(|p| metric.value(p)))
         {
             ui.label(egui::RichText::new(metric.format(last)).color(lines[0].color));
         }
@@ -992,7 +1089,7 @@ fn plot(
     );
     let painter = ui.painter_at(rect);
     let graph_painter = painter.with_clip_rect(area);
-    painter.rect_filled(area, 4.0, egui::Color32::from_rgb(17, 25, 37));
+    painter.rect_filled(area, 4.0, super::PANEL);
     let max = axis_max(
         metric,
         lines
@@ -1044,7 +1141,7 @@ fn plot(
     }
     let mut has_values = false;
     for line in lines {
-        for segment in segments(line.points, metric) {
+        for segment in segments(line.points, line.metric) {
             has_values = true;
             if segment.len() == 1 {
                 graph_painter.circle_filled(position(segment[0].0, segment[0].1), 2.0, line.color);
@@ -1122,6 +1219,7 @@ fn plot(
                 time(bucket + BUCKET_SECONDS, "%H:%M:%S %Z")
             ));
             for line in lines {
+                let metric = line.metric;
                 let point = hovered_point(line.points, timestamp);
                 ui.colored_label(
                     line.color,
@@ -1137,11 +1235,7 @@ fn plot(
                     ui.label(
                         egui::RichText::new(format!(
                             "Наблюдалось {:.1} с из 30 с",
-                            match metric {
-                                Metric::Gpu => p.gpu_observed_secs,
-                                Metric::Download | Metric::Upload => p.network_observed_secs,
-                                _ => p.duration_secs,
-                            }
+                            metric.observed(p)
                         ))
                         .small()
                         .color(MUTED),
@@ -1224,7 +1318,7 @@ mod tests {
         let initial = QueryIntent {
             seconds: 900,
             end: None,
-            mode: HistoryMode::Overview,
+            mode: HistoryMode::Compare,
             ids: vec![],
         };
         for changed in [
@@ -1381,9 +1475,24 @@ mod tests {
     }
     #[test]
     fn short_zoom_axis_labels_include_seconds() {
+        assert_eq!(axis_time_format(604800), "%d.%m %H:%M");
         assert_eq!(axis_time_format(60), "%H:%M:%S");
         assert_eq!(axis_time_format(299), "%H:%M:%S");
         assert_eq!(axis_time_format(300), "%H:%M");
+    }
+    #[test]
+    fn memory_overlay_uses_its_own_coverage_and_requires_capacity() {
+        let mut point = HistoryPoint {
+            ram_avg: Some(1024.),
+            ram_observed_secs: 30.,
+            duration_secs: 30.,
+            ..Default::default()
+        };
+        let metric = Metric::RamPercent(4096);
+        assert_eq!(metric.value(&point), Some(25.));
+        assert_eq!(Metric::RamPercent(0).value(&point), None);
+        point.ram_observed_secs = 0.;
+        assert!(segments(&[point], metric).is_empty());
     }
     #[test]
     fn zoom_is_bucket_aligned_bounded_and_direction_independent() {

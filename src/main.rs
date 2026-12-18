@@ -62,7 +62,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PC Activity Scanner")
-            .with_inner_size(egui::vec2(1400.0, 860.0))
+            .with_inner_size(egui::vec2(1440.0, 900.0))
             .with_min_inner_size(egui::vec2(960.0, 600.0))
             .with_icon(Arc::new(icon::window())),
         ..Default::default()

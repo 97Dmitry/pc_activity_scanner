@@ -87,7 +87,8 @@ pub struct ActivityApp {
     diagnostics_open: bool,
     network_error: Option<String>,
     network_requested_at: Option<Instant>,
-    history: VecDeque<(Instant, f32, f32)>,
+    history: VecDeque<ui::dashboard::Sample>,
+    rail: ui::dashboard::Rail,
     last_snapshot: Option<Instant>,
     wake_stop: Arc<AtomicBool>,
 }
@@ -177,6 +178,7 @@ impl ActivityApp {
             diagnostics_open: false,
             network_error,
             network_requested_at,
+            rail: ui::dashboard::Rail::new(&cc.egui_ctx),
             history: VecDeque::with_capacity(MAX_HISTORY),
             last_snapshot: None,
             wake_stop,
@@ -314,103 +316,149 @@ impl ActivityApp {
             && self.last_snapshot != Some(updated)
         {
             self.last_snapshot = Some(updated);
-            let mem_pct = if snap.ram_total == 0 {
-                0.0
-            } else {
-                snap.ram_used as f32 / snap.ram_total as f32 * 100.0
-            };
-            self.history.push_back((updated, snap.cpu_pct, mem_pct));
+            self.history
+                .push_back(ui::dashboard::Sample::new(updated, snap));
             if self.history.len() > MAX_HISTORY {
                 self.history.pop_front();
             }
         }
     }
 
-    fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new("PC Activity Scanner").size(20.0));
-            ui.label(
-                egui::RichText::new("Ресурсы и история")
-                    .small()
-                    .color(MUTED),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Выход").clicked() {
-                    self.quit(ui.ctx());
-                }
-                if ui
-                    .button(if self.paused {
-                        "Продолжить"
-                    } else {
-                        "Пауза"
-                    })
-                    .clicked()
-                {
-                    self.paused = !self.paused;
-                    self.collector.set_paused(self.paused);
-                    if self.paused {
-                        self.alert_toast = None;
+    fn navigation(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let screens = [
+            (Screen::Overview, "Обзор"),
+            (Screen::Processes, "Процессы"),
+            (Screen::Temperatures, "Датчики"),
+            (Screen::History, "История"),
+            (Screen::Compare, "Сравнение"),
+            (Screen::Settings, "Настройки"),
+        ];
+        let compact = ui.available_width() < 1180.;
+        egui::Panel::left("navigation")
+            .exact_size(if compact { 72. } else { 222. })
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(16, 21, 29))
+                    .inner_margin(12),
+            )
+            .show(ui, |ui| {
+                self.rail.brand(ui, compact);
+                for (index, (screen, title)) in screens.iter().enumerate() {
+                    if self
+                        .rail
+                        .item(ui, index, title, self.screen == *screen, compact)
+                    {
+                        self.screen = *screen;
                     }
                 }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Опрос: {} с",
-                        self.settings.poll_interval_ms / 1000
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    if ui
+                        .button(if compact { "×" } else { "Выход" })
+                        .on_hover_text("Завершить приложение")
+                        .clicked()
+                    {
+                        self.quit(ui.ctx());
+                    }
+                    let count = self
+                        .collector
+                        .alerts
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .events
+                        .len();
+                    if ui
+                        .button(if compact {
+                            count.to_string()
+                        } else {
+                            format!("События ({count})")
+                        })
+                        .on_hover_text("Журнал событий")
+                        .clicked()
+                    {
+                        self.alerts_open = true;
+                    }
+                    if !compact {
+                        ui.small(format!(
+                            "{}  /  {}",
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ));
+                        ui.strong(&self.rail.host);
+                    }
+                    ui.separator();
+                });
             });
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.screen, Screen::Overview, "Обзор");
-            ui.selectable_value(&mut self.screen, Screen::Processes, "Процессы");
-            ui.selectable_value(&mut self.screen, Screen::Temperatures, "Датчики");
-            ui.selectable_value(&mut self.screen, Screen::History, "История");
-            ui.selectable_value(&mut self.screen, Screen::Compare, "Сравнение");
-            ui.selectable_value(&mut self.screen, Screen::Settings, "Настройки");
-            ui.separator();
-            let count = self
-                .collector
-                .alerts
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .events
-                .len();
-            if ui.button(format!("События ({count})")).clicked() {
-                self.alerts_open = true;
-            }
-            ui.label(
-                egui::RichText::new("Локальный монитор ресурсов")
-                    .small()
-                    .color(MUTED),
-            );
-        });
+        egui::Panel::top("page-title")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::symmetric(30, 18)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let title = screens
+                        .iter()
+                        .find(|(screen, _)| *screen == self.screen)
+                        .unwrap()
+                        .1;
+                    ui.label(egui::RichText::new(title).size(30.).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.colored_label(
+                            MUTED,
+                            format!("{} сек", self.settings.poll_interval_ms / 1000),
+                        );
+                        if snapshot.updated_at.is_some()
+                            && let Some(at) =
+                                chrono::DateTime::from_timestamp(snapshot.sampled_at, 0)
+                        {
+                            ui.label(
+                                at.with_timezone(&chrono::Local)
+                                    .format("%H:%M:%S")
+                                    .to_string(),
+                            );
+                        }
+                        ui.separator();
+                        let (label, color) = match snapshot.updated_at {
+                            _ if self.paused => ("Пауза", ui::RAM),
+                            None => ("Ожидание данных", MUTED),
+                            Some(at)
+                                if at.elapsed().as_secs()
+                                    > self.settings.poll_interval_ms / 1000 + 3 =>
+                            {
+                                ("Данные устарели", ui::RAM)
+                            }
+                            _ => ("Сбор активен", ACCENT),
+                        };
+                        if ui
+                            .button(egui::RichText::new(label).color(color))
+                            .on_hover_text(if self.paused {
+                                "Продолжить"
+                            } else {
+                                "Пауза"
+                            })
+                            .clicked()
+                        {
+                            self.paused = !self.paused;
+                            self.collector.set_paused(self.paused);
+                            if self.paused {
+                                self.alert_toast = None;
+                            }
+                        }
+                        ui.painter().circle_filled(
+                            ui.next_widget_position() + egui::vec2(-5., 0.),
+                            4.,
+                            color,
+                        );
+                    });
+                });
+            });
     }
 
-    fn status_bar(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            let (status, color) = if self.paused {
-                ("Пауза".to_owned(), crate::ui::RAM)
-            } else if let Some(updated) = snapshot.updated_at {
-                let age = updated.elapsed().as_secs();
-                let stale = age > self.settings.poll_interval_ms / 1000 + 3;
-                (
-                    format!(
-                        "{} · обновлено {} с назад",
-                        if stale {
-                            "Данные устарели"
-                        } else {
-                            "Мониторинг"
-                        },
-                        age
-                    ),
-                    if stale { crate::ui::RAM } else { ACCENT },
-                )
-            } else {
-                ("Ожидание первого измерения…".to_owned(), MUTED)
-            };
-            ui.colored_label(color, status);
             let history_status = &self.history_service.view().status;
             ui.separator();
             ui.colored_label(
@@ -464,41 +512,55 @@ impl ActivityApp {
 
     fn filters(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            ui.label("Процессы");
-            ui.add(
+            ui.add_sized(
+                [ui.available_width().min(390.), 34.],
                 egui::TextEdit::singleline(&mut self.filters.query)
-                    .hint_text("Поиск: имя, PID, путь…")
-                    .desired_width(270.0),
+                    .hint_text("Поиск по имени, PID или пути"),
             );
-            ui.checkbox(&mut self.filters.only_active, "Только активные");
-            ui.checkbox(&mut self.filters.only_network, "С трафиком");
-            ui.checkbox(&mut self.filters.tree, "Дерево процессов");
-            ui.add_enabled(
-                !self.filters.tree,
-                egui::Checkbox::new(&mut self.filters.group_by_name, "Группировать по имени"),
-            );
-            if ui.button("Сбросить").clicked() {
-                self.filters = Filters::default();
+            for (tree, group, label) in [
+                (false, false, "Список"),
+                (false, true, "По имени"),
+                (true, false, "Дерево"),
+            ] {
+                if ui::choice(
+                    ui,
+                    self.filters.tree == tree && (tree || self.filters.group_by_name == group),
+                    label,
+                )
+                .clicked()
+                {
+                    self.filters.tree = tree;
+                    self.filters.group_by_name = group;
+                }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("CPU не менее");
-            ui.add(
-                egui::DragValue::new(&mut self.filters.minimum_cpu)
-                    .range(0.0..=100.0)
-                    .suffix(" %")
-                    .speed(0.5),
-            );
-            ui.add_space(10.0);
-            ui.label("RAM не менее");
-            ui.add(
-                egui::DragValue::new(&mut self.filters.minimum_ram_mb)
-                    .range(0..=65536)
-                    .suffix(" МиБ")
-                    .speed(10),
-            );
-            ui.add_space(16.0);
-            ui.checkbox(&mut self.detailed_metrics, "Подробные метрики");
+        ui.collapsing("Фильтры и столбцы", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.filters.only_active, "Только активные");
+                ui.checkbox(&mut self.filters.only_network, "С трафиком");
+                if ui.button("Сбросить").clicked() {
+                    self.filters = Filters::default();
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("CPU не менее");
+                ui.add(
+                    egui::DragValue::new(&mut self.filters.minimum_cpu)
+                        .range(0.0..=100.0)
+                        .suffix(" %")
+                        .speed(0.5),
+                );
+                ui.add_space(10.0);
+                ui.label("RAM не менее");
+                ui.add(
+                    egui::DragValue::new(&mut self.filters.minimum_ram_mb)
+                        .range(0..=65536)
+                        .suffix(" МиБ")
+                        .speed(10),
+                );
+                ui.add_space(16.0);
+                ui.checkbox(&mut self.detailed_metrics, "Подробные метрики");
+            });
         });
         ui.add_space(6.0);
     }
@@ -690,12 +752,12 @@ impl ActivityApp {
         use crate::alerts::{AlertMetric, AlertRule};
         let previous = self.settings.alerts.clone();
         let mut show_journal = false;
-        ui.group(|ui| {
+        ui::card().show(ui,|ui| {
             ui.set_min_width(ui.available_width());
             ui.heading("Уведомления о длительной нагрузке");
             let config = &mut self.settings.alerts;
-            ui.checkbox(&mut config.enabled, "Включить правила уведомлений");
-            ui.add_enabled(config.enabled, egui::Checkbox::new(&mut config.desktop, "Системные уведомления рабочего стола"));
+            ui::switch(ui,&mut config.enabled, "Включить правила уведомлений");
+            ui.add_enabled_ui(config.enabled,|ui|ui::switch(ui,&mut config.desktop, "Показывать уведомления на рабочем столе"));
             ui.small("Правила по процессам проверяют каждый отдельный PID и время жизни, независимо от поиска/группировки. 100% CPU — мощность всего хоста.");
             let mut remove = None;
             for (index, rule) in config.rules.iter_mut().enumerate() {
@@ -830,20 +892,19 @@ impl ActivityApp {
     }
 
     fn settings_screen(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Настройки");
-        self.alert_settings(ui);
-        ui.add_space(8.0);
-        ui.group(|ui| {
+        ui::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.heading("Окно и запуск");
+            ui.separator();
             if ui
-                .add_enabled(
-                    self.tray.is_some(),
-                    egui::Checkbox::new(
+                .add_enabled_ui(self.tray.is_some(), |ui| {
+                    ui::switch(
+                        ui,
                         &mut self.settings.close_to_tray,
-                        "При закрытии оставлять работать в трее",
-                    ),
-                )
+                        "Оставлять в трее при закрытии",
+                    )
+                })
+                .inner
                 .changed()
             {
                 self.save_settings();
@@ -858,29 +919,32 @@ impl ActivityApp {
             }
         });
         ui.add_space(10.0);
-        ui.group(|ui| {
+        ui::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.heading("Мониторинг");
             let previous = self.settings.poll_interval_ms;
             ui.horizontal(|ui| {
-                ui.label("Обновлять каждые");
-                egui::ComboBox::from_id_salt("sampling-interval")
-                    .selected_text(format!("{} с", previous / 1000))
-                    .show_ui(ui, |ui| {
-                        for value in [1000, 2000, 5000] {
-                            ui.selectable_value(
-                                &mut self.settings.poll_interval_ms,
-                                value,
-                                format!("{} с", value / 1000),
-                            );
-                        }
-                    });
+                ui.label("Интервал обновления");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("sampling-interval")
+                        .width(185.)
+                        .selected_text(format!("{} с", previous / 1000))
+                        .show_ui(ui, |ui| {
+                            for value in [1000, 2000, 5000] {
+                                ui.selectable_value(
+                                    &mut self.settings.poll_interval_ms,
+                                    value,
+                                    format!("{} с", value / 1000),
+                                );
+                            }
+                        });
+                });
             });
             if previous != self.settings.poll_interval_ms {
                 self.save_settings();
             }
             let mut enabled = self.settings.network_enabled();
-            if ui.checkbox(&mut enabled, "Трафик по приложениям").changed() {
+            if ui::switch(ui, &mut enabled, "Трафик по приложениям").changed() {
                 self.set_network(enabled);
             }
             if !enabled {
@@ -888,12 +952,11 @@ impl ActivityApp {
             }
         });
         ui.add_space(10.0);
-        ui.group(|ui| {
+        ui::card().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.heading("История");
-            let mut changed = ui
-                .checkbox(&mut self.settings.history_enabled, "Записывать историю")
-                .changed();
+            let mut changed =
+                ui::switch(ui, &mut self.settings.history_enabled, "Записывать историю").changed();
             ui.horizontal(|ui| {
                 ui.label("Хранить");
                 let old = self.settings.history_retention_days;
@@ -946,6 +1009,7 @@ impl ActivityApp {
             }
         });
         ui.add_space(10.0);
+        self.alert_settings(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("PC Activity Scanner {}", env!("CARGO_PKG_VERSION")));
             if ui.button("Диагностика").clicked() {
@@ -1062,7 +1126,6 @@ impl ActivityApp {
     }
 
     fn process_screen(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
-        ui::summary(ui, snapshot, &self.history);
         self.network_controls(ui, false);
         self.filters(ui);
         if self.filters.tree {
@@ -1137,14 +1200,18 @@ impl ActivityApp {
                 self.filters = Filters::default();
             }
         } else {
-            ui::table::process_table(
-                ui,
-                &rows,
-                &mut self.sort,
-                &mut self.selected_process,
-                self.detailed_metrics,
-                &mut self.process_view,
-            );
+            ui::card().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading("Процессы по нагрузке");
+                ui::table::process_table(
+                    ui,
+                    &rows,
+                    &mut self.sort,
+                    &mut self.selected_process,
+                    self.detailed_metrics,
+                    &mut self.process_view,
+                );
+            });
         }
     }
 }
@@ -1181,46 +1248,48 @@ impl eframe::App for ActivityApp {
             self.diagnostics_open = true;
         }
         self.diagnostics(ui.ctx(), &snap);
-        egui::Panel::bottom("status-bar").show(ui, |ui| self.status_bar(ui, &snap));
-        egui::Panel::top("navigation").show(ui, |ui| self.header(ui));
+        self.navigation(ui, &snap);
+        egui::Panel::bottom("status-bar").show(ui, |ui| self.status_bar(ui));
         self.history_ui.poll_export();
         if let Some(message) = self.history_ui.feedback.take() {
             self.last_action_error = None;
             self.feedback = message;
         }
-        egui::CentralPanel::default().show(ui, |ui| match self.screen {
-            Screen::Overview => {
-                ui.label(
-                    egui::RichText::new(if self.paused {
-                        "Последнее измерение · пауза"
-                    } else {
-                        "Сейчас"
-                    })
-                    .strong()
-                    .color(MUTED),
-                );
-                self.network_controls(ui, true);
-                ui::live_summary(ui, &snap);
-                ui.add_space(12.0);
-                self.history_ui
-                    .show(ui, &self.history_service, HistoryMode::Overview)
-            }
-            Screen::History => {
-                self.network_controls(ui, true);
-                self.history_ui
-                    .show(ui, &self.history_service, HistoryMode::Applications)
-            }
-            Screen::Compare => {
-                self.network_controls(ui, true);
-                self.history_ui
-                    .show(ui, &self.history_service, HistoryMode::Compare)
-            }
-            Screen::Processes => self.process_screen(ui, &snap),
-            Screen::Temperatures => ui::temperatures::show(ui, &snap, &self.settings.alerts),
-            Screen::Settings => {
-                egui::ScrollArea::vertical().show(ui, |ui| self.settings_screen(ui));
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::symmetric(28, 10)),
+            )
+            .show(ui, |ui| match self.screen {
+                Screen::Overview => {
+                    egui::ScrollArea::vertical().id_salt("live").show(ui, |ui| {
+                        if self.settings.should_offer_network_setup() {
+                            self.network_controls(ui, true);
+                        }
+                        ui::dashboard::overview(ui, &snap, &self.history);
+                        ui::live_summary(ui, &snap);
+                        if !self.settings.should_offer_network_setup() {
+                            self.network_controls(ui, true);
+                        }
+                    });
+                }
+                Screen::History => {
+                    self.network_controls(ui, true);
+                    self.history_ui
+                        .show(ui, &self.history_service, HistoryMode::Applications)
+                }
+                Screen::Compare => {
+                    self.network_controls(ui, true);
+                    self.history_ui
+                        .show(ui, &self.history_service, HistoryMode::Compare)
+                }
+                Screen::Processes => self.process_screen(ui, &snap),
+                Screen::Temperatures => ui::temperatures::show(ui, &snap, &self.settings.alerts),
+                Screen::Settings => {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.settings_screen(ui));
+                }
+            });
         self.connection_window(ui.ctx(), &snap);
         self.alert_windows(ui.ctx());
     }

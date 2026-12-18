@@ -1,6 +1,16 @@
 # PC Activity Scanner — product specification (SDD)
 
-Version: 0.6.0. Supported signals and their availability contracts are listed below.
+## Desktop redesign — acceptance
+
+- Match the [six desktop frames](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC)
+  at 1440×900. At 960×600 keep all destinations reachable via a compact rail,
+  with scrolling for wide tables and long content.
+- Overview shows live CPU, GPU, memory and network cards, one minute of CPU
+  and GPU samples and four top CPU processes independent of process filters.
+  Missing GPU readings are unknown; gaps and pauses must not be interpolated.
+- Keep detailed metrics, history navigation/export, comparison selection,
+  sensor freshness, alerts, diagnostics, pause and quit accessible. History
+  groups resource charts with app activity. Only offer supported time ranges.
 
 ## Objective
 
@@ -47,7 +57,7 @@ Process lifetime identities use native creation time, with no elevation.
 7. **No silent platform claims.** When the OS or driver does not provide a signal, show `—` plus a status explanation. Never derive per-PID network traffic from system-wide network traffic.
 8. **Delivery.** GitHub Actions on each push to `main` runs formatting, lint, unit tests and builds on Windows and Linux with Rust 1.95.0. Linux also checks window startup/resizing with Xvfb. Normal pushes do not publish releases. Version tags matching Cargo.toml/Cargo.lock and a commit on main publish a numbered Latest release only after both builds pass, with release notes, ready-to-run Windows/Linux archives, standalone binaries and SHA256 checksums.
 
-9. **Historical analysis.** Provide Overview, History and Compare views with 1/6/12/24-hour ranges, previous/next/Now navigation, application search/ranking and selected-application detail. Include exited apps. Compare at most four apps on a shared scale. Render local time axes, hover values and missing-data gaps. Show observed coverage, not just the requested duration.
+9. **Historical analysis.** History and Compare support 5/15/30-minute, 1/6/12/24-hour and weekly ranges, previous/next/Now navigation, application search/ranking and selected-application detail. Include exited apps. Compare at most four apps on a shared scale. Render local time axes, hover values and missing-data gaps. Show observed coverage, not just the requested duration.
 10. **History durability.** Capture on the collector thread through a bounded nonblocking recorder channel into a single SQLite worker, including hidden-window use. Initial/resume samples reset continuity. Use executable identity and per-lifetime network counter deltas; unknown/reset/gap counters must not be charged as real zero or double-integrated. Keep live monitoring usable after storage failures. Enforce schema ownership/version checks and a 512-MiB main-database page limit. Preserve committed history across restart; orderly shutdown flushes a partial bucket with bounded waiting, crashes may lose the uncommitted bucket.
 11. **History export.** Export the selected loaded historical window separately from live CSV, with real UTC/local timestamps and metric coverage. Unknown values stay empty; names/paths remain formula-safe and filenames collision-free.
 

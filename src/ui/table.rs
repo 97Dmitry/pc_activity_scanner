@@ -22,6 +22,7 @@ pub fn process_table(
                         | SortColumn::Pid
                         | SortColumn::Cpu
                         | SortColumn::Ram
+                        | SortColumn::Gpu
                         | SortColumn::Down
                         | SortColumn::Up
                         | SortColumn::Metric(
@@ -37,7 +38,7 @@ pub fn process_table(
             ui.set_min_width(if detailed { 1240.0 } else { 740.0 });
             let mut builder = TableBuilder::new(ui)
                 .id_salt(("processes-table", detailed))
-                .striped(true)
+                .striped(false)
                 .resizable(true)
                 .auto_shrink([false, false]);
             for (column, _) in &columns {
@@ -56,11 +57,11 @@ pub fn process_table(
                     for &(column, label) in &columns {
                         header.col(|ui| {
                             let active = sort.column == column;
-                            let response = ui.button(if active {
+                            let response = ui.add(egui::Button::new(egui::RichText::new(if active {
                                 format!("{label}   ")
                             } else {
                                 label.into()
-                            });
+                            }).color(if active { ACCENT } else { MUTED })).frame(false));
                             if active {
                                 let x = response.rect.right() - 9.0;
                                 let y = response.rect.center().y;
@@ -88,8 +89,9 @@ pub fn process_table(
                     }
                 })
                 .body(|body| {
-                    body.rows(32.0, rows.len(), |mut table_row| {
-                        let row = &rows[table_row.index()];
+                    body.rows(40.0, rows.len(), |mut table_row| {
+                        let index=table_row.index();
+                        let row = &rows[index];
                         let selected = *selected_process == Some(row.identity()) && !row.is_group;
                         table_row.set_selected(selected);
                         for &(column, _) in &columns {
@@ -106,6 +108,9 @@ pub fn process_table(
                                             egui::vec2(14.0, 14.0),
                                             if row.is_group { egui::Sense::click() } else { egui::Sense::hover() },
                                         );
+                                        if !row.is_group {
+                                            ui.painter().circle_filled(icon.rect.center(),4.,super::COLORS[index%4]);
+                                        }
                                         if row.is_group {
                                             // Paint geometry: text arrow glyphs are absent from the bundled font.
                                             egui::collapsing_header::paint_default_icon(
