@@ -54,6 +54,9 @@ This project is not declared production-ready until the following pass on actual
 - [ ] 5/15/30-minute, 1/6/12/24-hour and weekly ranges and Earlier/Later/Now select the displayed window; exited apps remain inspectable.
 - [ ] Ranking identifies executables with equal names/different paths, and distinguishes CPU contribution from observed-time CPU average.
 - [ ] Select an app, inspect CPU/RAM/GPU/network plots, compare up to four apps, change metrics and search.
+- [ ] Check four apps consecutively without reopening the picker. Verify rows
+  stay in place during loading, a fifth is disabled, and unchecking one allows
+  a replacement. Verify the chart and CSV reflect the final selection.
 - [ ] Hover reports actual bucket times/values; CPU/GPU axis stays 0–100; offline, unknown and partial intervals are not bridged.
 - [ ] Pause/resume (including rapid toggles), hidden window and Settings do not misattribute or interrupt intended recording.
 - [ ] Disable recording, browse existing history, set 1/3/7-day retention, and confirm clear; cancel preserves data.

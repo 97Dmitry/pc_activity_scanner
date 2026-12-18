@@ -162,8 +162,16 @@ impl HistoryUi {
     }
     fn set_intent(&mut self, intent: QueryIntent) {
         if self.intent.as_ref() != Some(&intent) {
-            // A real selection change must never display old data with new labels.
-            self.displayed = None;
+            // The ranking covers all apps, independent of the requested series.
+            let reuse_ranking = intent.mode == HistoryMode::Compare
+                && self.intent.as_ref().is_some_and(|old| {
+                    old.mode == intent.mode
+                        && old.seconds == intent.seconds
+                        && old.end == intent.end
+                });
+            if !reuse_ranking {
+                self.displayed = None;
+            }
             self.last_request = None;
             self.intent = Some(intent);
         }
@@ -208,6 +216,8 @@ impl HistoryUi {
         self.accept_view(Arc::clone(&latest));
         let displayed = self.displayed.clone();
         let matching = displayed.is_some();
+        let series_ready =
+            mode != HistoryMode::Compare || self.query.application_ids == self.compare;
         let view = displayed.as_ref().unwrap_or(&latest);
         let (display_from, display_to) = if matching {
             (self.query.from, self.query.to)
@@ -240,7 +250,10 @@ impl HistoryUi {
             }
             if ui
                 .add_enabled(
-                    matching && !view.data.systems.is_empty() && self.export.is_none(),
+                    matching
+                        && series_ready
+                        && !view.data.systems.is_empty()
+                        && self.export.is_none(),
                     egui::Button::new(if self.export.is_some() {
                         "Сохранение…"
                     } else {
@@ -289,6 +302,9 @@ impl HistoryUi {
         if latest.request_id == self.requested_query.request_id && latest.query_error.is_some() {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(RAM, "Не удалось обновить выбранный период");
+                if matching && !series_ready && ui.button("Повторить").clicked() {
+                    self.invalidate();
+                }
                 if ui.small_button("Подробнее").clicked() {
                     self.diagnostics_requested = true;
                 }
@@ -672,12 +688,16 @@ impl HistoryUi {
                                 } else {
                                     self.selected == Some(app.id)
                                 };
-                                let response = ui.add_enabled(
-                                    !comparing
-                                        || selected
-                                        || self.compare.len() < MAX_COMPARISON_APPS,
-                                    egui::Button::selectable(selected, &app.name).truncate(),
-                                );
+                                 let mut checked = selected;
+                                 let response = if comparing {
+                                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                                     ui.add_enabled(
+                                         selected || self.compare.len() < MAX_COMPARISON_APPS,
+                                         egui::Checkbox::new(&mut checked, &app.name),
+                                     )
+                                 } else {
+                                     ui.add(egui::Button::selectable(selected, &app.name).truncate())
+                                 };
                                 if response
                                     .on_hover_text(if app.executable.is_empty() {
                                         "Путь недоступен; идентификация по имени"
@@ -695,7 +715,8 @@ impl HistoryUi {
                                     } else {
                                         self.selected = Some(app.id);
                                     }
-                                    self.invalidate();
+                                     self.invalidate();
+                                     ui.ctx().request_repaint();
                                 }
                             });
                             row.col(|ui| {
@@ -872,6 +893,14 @@ impl HistoryUi {
             self.invalidate();
             ui.label("Приложение без данных в этом периоде исключено из сравнения.");
         }
+        super::card().show(ui, |ui| {
+            ui.heading(format!(
+                "Выбранные приложения   ·   {} из {MAX_COMPARISON_APPS}",
+                self.compare.len()
+            ));
+            self.applications(ui, data, true);
+        });
+        ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
             for (metric, label) in [
                 (Metric::Cpu, "CPU"),
@@ -908,9 +937,14 @@ impl HistoryUi {
                     ui.colored_label(line.color, line.name);
                 }
             });
-            if self.compare.is_empty() {
-                ui.add_space(25.0);
-                ui.label("Выберите до четырёх приложений в таблице ниже.");
+            const CHART_HEIGHT: f32 = 235.0;
+            if self.compare.is_empty() || self.query.application_ids != self.compare {
+                ui.label(if self.compare.is_empty() {
+                    "Отметьте до четырёх приложений в таблице выше."
+                } else {
+                    "Ожидание данных для выбранных приложений…"
+                });
+                ui.add_space(CHART_HEIGHT);
             } else {
                 plot(
                     ui,
@@ -919,16 +953,9 @@ impl HistoryUi {
                     self.compare_metric,
                     &self.query,
                     &mut self.pending_zoom,
-                    235.0,
+                    CHART_HEIGHT,
                 );
             }
-        });
-        ui.add_space(10.);
-        super::card().show(ui, |ui| {
-            ui.heading(format!(
-                "Выбранные приложения   ·   {} из 4",
-                self.compare.len()
-            ));
             let mut remove = None;
             for (i, id) in self.compare.iter().enumerate() {
                 if let Some(app) = data.applications.iter().find(|app| app.id == *id) {
@@ -959,13 +986,6 @@ impl HistoryUi {
             if let Some(i) = remove {
                 self.compare.remove(i);
                 self.invalidate();
-            }
-            if self.compare.is_empty() {
-                self.applications(ui, data, true);
-            } else {
-                ui.collapsing("Изменить выбор приложений", |ui| {
-                    self.applications(ui, data, true)
-                });
             }
         });
     }
@@ -1314,11 +1334,105 @@ mod tests {
         assert_eq!(history.displayed.as_ref().unwrap().request_id, 2);
     }
     #[test]
+    fn comparison_checkboxes_stay_in_place_and_allow_replacement_at_limit() {
+        let ctx = egui::Context::default();
+        let data = HistoryData {
+            applications: (1..=5)
+                .map(|id| ApplicationSummary {
+                    id,
+                    name: format!("test-app-{id}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut history = HistoryUi::default();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1440., 900.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    history.comparison(ui, &data);
+                },
+            );
+            output.textures_delta.clear();
+            let positions: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("test-app-") => {
+                        Some(t.pos + egui::vec2(3., 6.))
+                    }
+                    _ => None,
+                })
+                .take(5)
+                .collect();
+            (positions, history.compare.clone())
+        };
+        frame(vec![]);
+        let (positions, _) = frame(vec![]);
+        assert_eq!(positions.len(), 5);
+        for (index, expected) in [
+            (0, vec![1]),
+            (1, vec![1, 2]),
+            (2, vec![1, 2, 3]),
+            (3, vec![1, 2, 3, 4]),
+            (4, vec![1, 2, 3, 4]),
+            (1, vec![1, 3, 4]),
+            (4, vec![1, 3, 4, 5]),
+        ] {
+            let pos = positions[index];
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            frame(vec![button(false)]);
+            let (actual, ids) = frame(vec![]);
+            assert_eq!(ids, expected);
+            assert_eq!(actual, positions);
+        }
+    }
+    #[test]
+    fn comparison_picker_stays_available_during_consecutive_selections() {
+        let mut intent = QueryIntent {
+            seconds: 900,
+            end: None,
+            mode: HistoryMode::Compare,
+            ids: vec![],
+        };
+        let snapshot = Arc::new(HistoryView::default());
+        let mut history = HistoryUi {
+            intent: Some(intent.clone()),
+            displayed: Some(snapshot.clone()),
+            ..Default::default()
+        };
+        for id in 1..=4 {
+            intent.ids.push(id);
+            history.set_intent(intent.clone());
+            assert!(
+                history
+                    .displayed
+                    .as_ref()
+                    .is_some_and(|v| Arc::ptr_eq(v, &snapshot))
+            );
+            assert!(history.last_request.is_none());
+        }
+    }
+    #[test]
     fn changed_selection_discards_cached_data_and_rejects_old_results() {
         let initial = QueryIntent {
             seconds: 900,
             end: None,
-            mode: HistoryMode::Compare,
+            mode: HistoryMode::Applications,
             ids: vec![],
         };
         for changed in [
@@ -1331,7 +1445,7 @@ mod tests {
                 ..initial.clone()
             },
             QueryIntent {
-                mode: HistoryMode::Applications,
+                mode: HistoryMode::Compare,
                 ..initial.clone()
             },
             QueryIntent {
