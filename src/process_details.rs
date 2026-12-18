@@ -5,6 +5,16 @@ use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
+#[cfg(target_os = "linux")]
+pub(crate) fn boot_time() -> std::io::Result<u64> {
+    static BOOT_TIME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&boot) = BOOT_TIME.get() {
+        return Ok(boot);
+    }
+    let boot = sysinfo::System::boot_time().map_err(std::io::Error::other)?;
+    Ok(*BOOT_TIME.get_or_init(|| boot))
+}
+
 /// Exact native creation token, read without sampling resources or elevation.
 pub fn process_lifetime(pid: u32) -> Option<u64> {
     #[cfg(target_os = "windows")]
@@ -323,8 +333,7 @@ mod linux {
                 "Process lifetime changed while reading details",
             ));
         }
-        static BOOT_TIME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let boot = *BOOT_TIME.get_or_init(sysinfo::System::boot_time);
+        let boot = super::boot_time()?;
         let started_at = boot
             .checked_add(
                 stat.started
