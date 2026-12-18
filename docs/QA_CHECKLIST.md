@@ -157,7 +157,14 @@ This project is not declared production-ready until the following pass on actual
 
 ## Extended resources / stage 7
 
-- [ ] On «Температуры», verify component groups, sensor labels and °C units;
+- [ ] On «Датчики» at 960×600, expand all four primary groups independently,
+  scroll details and verify summaries stay visible, even with no sensors.
+  Compare the hottest temperature in each group with its channels. Verify
+  min/mean/max and trends reset after loss and roll over after 60 samples.
+- [ ] Compare WDDM, AMD PMLog, PDH frequency and PhysicalDrive readings with
+  available hardware; check Linux hwmon units and cpufreq. Verify °C alerts
+  and highlighting, including missing readings and repeated collector ticks.
+- [ ] Verify component groups, sensor labels and °C units;
   ACPI zones stay separate from CPU. Pause until readings expire and resume.
   Unavailable/unsupported/analog-with-unknown-unit inputs remain unknown.
 - [ ] Compare NVIDIA temperature with the same native tool. Only explicit
@@ -165,8 +172,8 @@ This project is not declared production-ready until the following pass on actual
   hw_slowdown, high temperature and low frequency never do.
 - [ ] Linux thermal counters deduplicate package/core aliases, start unknown,
   reset on gaps/resets and show new transitions rather than current throttling.
-- [ ] Missing driver, stalled CLI or stale snapshot clears values; timeout,
-  cancellation, output limits and own-child cleanup remain off the GUI thread.
+- [ ] Missing driver or stale snapshot clears values; a stalled driver must
+  not block GUI or collector. Sensor sampling starts no external program.
 
 
 ## Extended resources / stage 8

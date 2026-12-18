@@ -1,6 +1,7 @@
 //! Pure rules over completed collector snapshots. No OS sampling or system control.
 use crate::metrics::MetricKind;
 use crate::model::{ProcessIdentity, ProcessRow, Snapshot};
+use crate::thermal::ThermalGroup;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -11,6 +12,10 @@ const MAX_EVENTS: usize = 100;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AlertMetric {
+    CpuTemp,
+    GpuTemp,
+    RamTemp,
+    DriveTemp,
     SystemCpu,
     ProcessCpu,
     Resident,
@@ -21,7 +26,20 @@ pub enum AlertMetric {
     IoWrite,
 }
 impl AlertMetric {
-    pub const ALL: [Self; 8] = [
+    pub fn group(self) -> Option<ThermalGroup> {
+        match self {
+            Self::CpuTemp => Some(ThermalGroup::Cpu),
+            Self::GpuTemp => Some(ThermalGroup::Gpu),
+            Self::RamTemp => Some(ThermalGroup::Memory),
+            Self::DriveTemp => Some(ThermalGroup::Storage),
+            _ => None,
+        }
+    }
+    pub const ALL: [Self; 12] = [
+        Self::CpuTemp,
+        Self::GpuTemp,
+        Self::RamTemp,
+        Self::DriveTemp,
         Self::SystemCpu,
         Self::ProcessCpu,
         Self::Resident,
@@ -34,6 +52,10 @@ impl AlertMetric {
     pub fn label(self) -> &'static str {
         match self {
             Self::SystemCpu => "Общий CPU",
+            Self::CpuTemp => "Температура CPU (макс.)",
+            Self::GpuTemp => "Температура GPU (макс.)",
+            Self::RamTemp => "Температура RAM (макс.)",
+            Self::DriveTemp => "Температура накопителей (макс.)",
             Self::ProcessCpu => "CPU процесса",
             Self::Resident => "Resident / working set",
             Self::ResidentGrowth => "Рост resident без снижения",
@@ -44,6 +66,9 @@ impl AlertMetric {
         }
     }
     pub fn unit(self) -> &'static str {
+        if self.group().is_some() {
+            return "°C";
+        }
         match self {
             Self::SystemCpu | Self::ProcessCpu | Self::Gpu => "%",
             Self::IoRead | Self::IoWrite => "bytes/s",
@@ -53,12 +78,15 @@ impl AlertMetric {
     pub fn format(self, value: f64) -> String {
         match self.unit() {
             "%" => format!("{value:.1}%"),
+            "°C" => format!("{value:.1} °C"),
             "bytes/s" => crate::model::format_rate(Some(value)),
             _ => crate::model::format_size(value),
         }
     }
-    fn default_threshold(self) -> f64 {
+    pub fn default_threshold(self) -> f64 {
         match self {
+            Self::CpuTemp | Self::GpuTemp => 90.,
+            Self::RamTemp | Self::DriveTemp => 70.,
             Self::SystemCpu | Self::ProcessCpu | Self::Gpu => 90.0,
             Self::ResidentGrowth => 256.0 * 1024.0 * 1024.0,
             Self::IoRead | Self::IoWrite => 10.0 * 1024.0 * 1024.0,
@@ -185,6 +213,7 @@ struct StateKey {
 }
 #[derive(Default)]
 struct RuleState {
+    sensor_at: Option<Instant>,
     previous: Option<f64>,
     anchor: Option<f64>,
     started_at: i64,
@@ -206,6 +235,20 @@ impl RuleState {
         contiguous: bool,
         now: Instant,
     ) -> Option<(f64, i64, f64)> {
+        let mut seconds = sample.sample_seconds;
+        if rule.metric.group().is_some() {
+            let at = sample.thermal.updated_at.filter(|_| value.is_some());
+            let old = std::mem::replace(&mut self.sensor_at, at);
+            if contiguous && at.is_some() && at == old {
+                return None;
+            }
+            let elapsed = at.zip(old).and_then(|(a, b)| a.checked_duration_since(b));
+            if !contiguous || elapsed.is_none_or(|d| d.as_secs_f64() > 12.) {
+                self.baseline(value, sample.sampled_at);
+                return None;
+            }
+            seconds = elapsed.unwrap().as_secs_f64();
+        }
         let Some(current) = value else {
             self.baseline(None, sample.sampled_at);
             return None;
@@ -219,14 +262,14 @@ impl RuleState {
                 self.baseline(Some(current), sample.sampled_at);
                 return None;
             }
-            self.seconds += sample.sample_seconds;
+            self.seconds += seconds;
             current - self.anchor.unwrap_or(previous)
         } else {
             if previous < rule.threshold || current < rule.threshold {
                 self.baseline(Some(current), sample.sampled_at);
                 return None;
             }
-            self.seconds += sample.sample_seconds;
+            self.seconds += seconds;
             current
         };
         self.previous = Some(current);
@@ -351,8 +394,11 @@ impl AlertEngine {
             .enumerate()
             .filter(|(_, rule)| rule.enabled)
         {
-            if rule.metric == AlertMetric::SystemCpu {
-                let value = known(rule.metric, Some(sample.cpu_pct as f64));
+            if rule.metric == AlertMetric::SystemCpu || rule.metric.group().is_some() {
+                let value = match rule.metric.group() {
+                    Some(group) => sample.thermal.hottest(group, now),
+                    None => known(rule.metric, Some(sample.cpu_pct as f64)),
+                };
                 unavailable += usize::from(value.is_none());
                 let candidate = Candidate {
                     key: StateKey {
@@ -500,7 +546,11 @@ fn known(metric: AlertMetric, value: Option<f64>) -> Option<f64> {
 }
 fn process_value(row: &ProcessRow, metric: AlertMetric) -> Option<f64> {
     let value = match metric {
-        AlertMetric::SystemCpu => None,
+        AlertMetric::SystemCpu
+        | AlertMetric::CpuTemp
+        | AlertMetric::GpuTemp
+        | AlertMetric::RamTemp
+        | AlertMetric::DriveTemp => None,
         AlertMetric::ProcessCpu => row.cpu_pct.map(|v| v as f64),
         AlertMetric::Resident | AlertMetric::ResidentGrowth => row.ram_bytes.map(|v| v as f64),
         AlertMetric::PrivateCommit => row.metrics.get(&MetricKind::PrivateCommit).copied(),
@@ -614,6 +664,29 @@ mod tests {
                 .len(),
             1
         );
+    }
+    #[test]
+    fn thermal_dwell_needs_distinct_measurements_and_resets_on_missing() {
+        let origin = Instant::now();
+        let config = config(AlertMetric::GpuTemp, 85., 2, 1);
+        let mut engine = AlertEngine::default();
+        for tick in 0..=10 {
+            let mut s = sample(origin, tick as f64, 1., None, 1);
+            s.thermal.updated_at = Some(origin + Duration::from_secs(tick / 5 * 5));
+            if tick != 4 {
+                for temp in [60., 95.] {
+                    s.thermal.readings.push(crate::thermal::ThermalReading {
+                        group: ThermalGroup::Gpu,
+                        celsius: Some(temp),
+                        ..Default::default()
+                    });
+                }
+            }
+            assert_eq!(
+                engine.evaluate(&s, &config, 1.).len(),
+                usize::from(tick == 10)
+            );
+        }
     }
     #[test]
     fn cooldown_survives_unknown_data_and_uses_monotonic_not_utc_time() {
