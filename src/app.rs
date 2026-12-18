@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const MAX_HISTORY: usize = 120;
+mod preferences;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -47,8 +48,17 @@ fn reconcile_startup(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SettingsPage {
+    General,
+    Storage,
+    Notifications,
+}
+
 pub struct ActivityApp {
     settings: Settings,
+    settings_page: SettingsPage,
+    notification_editor: ui::notifications::Editor,
     filters: Filters,
     process_view: ProcessView,
     connections: crate::connections::Connections,
@@ -150,6 +160,8 @@ impl ActivityApp {
             #[cfg(target_os = "windows")]
             startup_apply_requested: false,
             settings,
+            settings_page: SettingsPage::General,
+            notification_editor: Default::default(),
             filters: Filters::default(),
             process_view: ProcessView::default(),
             connections: crate::connections::Connections::default(),
@@ -390,6 +402,12 @@ impl ActivityApp {
                     ui.separator();
                 });
             });
+        if matches!(
+            self.screen,
+            Screen::History | Screen::Compare | Screen::Settings
+        ) {
+            return;
+        }
         egui::Panel::top("page-title")
             .show_separator_line(false)
             .frame(
@@ -632,14 +650,22 @@ impl ActivityApp {
 
     #[cfg(target_os = "windows")]
     fn startup_settings(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Запуск вместе с Windows");
         let busy = self.startup.is_busy();
         let mut enabled = self.startup_current.is_some_and(|state| state.enabled);
         if ui
-            .add_enabled(
-                !busy,
-                egui::Checkbox::new(&mut enabled, "Запускать при входе в Windows"),
-            )
+            .add_enabled_ui(!busy, |ui| {
+                ui::toggle(
+                    ui,
+                    &mut enabled,
+                    "Запускать вместе с Windows",
+                    if self.startup_current.is_some_and(|s| s.elevated) {
+                        "Запуск с правами администратора."
+                    } else {
+                        "Открывать приложение при входе в систему."
+                    },
+                )
+            })
+            .inner
             .changed()
         {
             self.startup_draft = crate::autostart::State {
@@ -667,18 +693,20 @@ impl ActivityApp {
         if self.startup_error.is_some() && self.startup_current.is_some() {
             ui.label("Последнее подтверждённое состояние:");
         }
-        match self.startup_current {
-            Some(state) if state.enabled && state.elevated => {
-                ui.label("Запуск с правами администратора включён");
-            }
-            Some(state) if state.enabled => {
-                ui.label("Автозапуск включён");
-            }
-            Some(_) => {
-                ui.label("Автозапуск выключен");
-            }
-            None => {
-                ui.label("Состояние автозапуска ещё не подтверждено");
+        if self.startup_error.is_some() || self.startup_current.is_none() {
+            match self.startup_current {
+                Some(state) if state.enabled && state.elevated => {
+                    ui.label("Запуск с правами администратора включён");
+                }
+                Some(state) if state.enabled => {
+                    ui.label("Автозапуск включён");
+                }
+                Some(_) => {
+                    ui.label("Автозапуск выключен");
+                }
+                None => {
+                    ui.label("Состояние автозапуска ещё не подтверждено");
+                }
             }
         }
         if let Some(error) = &self.startup_error {
@@ -712,13 +740,6 @@ impl ActivityApp {
                 }
             });
         }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Проверить состояние"))
-            .clicked()
-        {
-            self.startup_apply_requested = false;
-            self.startup.query();
-        }
         if let Some(actual) = self
             .startup_current
             .filter(|state| state.enabled && state.needs_repair)
@@ -738,7 +759,11 @@ impl ActivityApp {
                 }
             });
         }
-        egui::CollapsingHeader::new("Дополнительный режим").show(ui, |ui| {
+        egui::CollapsingHeader::new("Дополнительно: проверка и права запуска").show(ui, |ui| {
+            if ui.add_enabled(!busy,egui::Button::new("Проверить состояние")).clicked(){
+                self.startup_apply_requested=false;
+                self.startup.query();
+            }
             ui.label("Запуск с правами администратора: Windows установит защищённую копию приложения. Повышенные права получит всё приложение.");
             if ui.add_enabled(!busy, egui::Button::new("Настроить запуск с правами администратора…")).clicked() {
                 self.startup_draft = crate::autostart::State { enabled: true, elevated: true, needs_repair: false };
@@ -746,80 +771,6 @@ impl ActivityApp {
                 self.startup.configure(self.startup_draft);
             }
         });
-    }
-
-    fn alert_settings(&mut self, ui: &mut egui::Ui) {
-        use crate::alerts::{AlertMetric, AlertRule};
-        let previous = self.settings.alerts.clone();
-        let mut show_journal = false;
-        ui::card().show(ui,|ui| {
-            ui.set_min_width(ui.available_width());
-            ui.heading("Уведомления о длительной нагрузке");
-            let config = &mut self.settings.alerts;
-            ui::switch(ui,&mut config.enabled, "Включить правила уведомлений");
-            ui.add_enabled_ui(config.enabled,|ui|ui::switch(ui,&mut config.desktop, "Показывать уведомления на рабочем столе"));
-            ui.small("Правила по процессам проверяют каждый отдельный PID и время жизни, независимо от поиска/группировки. 100% CPU — мощность всего хоста.");
-            let mut remove = None;
-            for (index, rule) in config.rules.iter_mut().enumerate() {
-                ui.push_id(("alert-rule",index), |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.checkbox(&mut rule.enabled, format!("Правило {}", index+1));
-                        let old_metric = rule.metric;
-                        egui::ComboBox::from_id_salt("metric").selected_text(rule.metric.label()).show_ui(ui, |ui| {
-                            for metric in AlertMetric::ALL { ui.selectable_value(&mut rule.metric, metric, metric.label()); }
-                        });
-                        if old_metric != rule.metric { rule.threshold = rule.metric.default_threshold(); }
-                        if ui.small_button("Удалить").clicked() { remove = Some(index); }
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Порог");
-                        let percent = rule.metric.unit() == "%";
-                        let scale = if percent || rule.metric.group().is_some() { 1.0 } else { 1024.0*1024.0 };
-                        let mut shown = rule.threshold/scale;
-                        let suffix = match rule.metric.unit() { "°C"=>" °C", "%" => " %", "bytes/s" => " МиБ/с", _ => " МиБ" };
-                        if ui.add(egui::DragValue::new(&mut shown).range(0.1..=if percent {100.0} else {1_000_000_000.0}).suffix(suffix).speed(if percent {0.5} else {1.0})).changed() { rule.threshold = shown*scale; }
-                        ui.label("Длительность"); ui.add(egui::DragValue::new(&mut rule.duration_secs).range(1..=3600).suffix(" с"));
-                        ui.label("Повтор не чаще"); ui.add(egui::DragValue::new(&mut rule.cooldown_secs).range(1..=86400).suffix(" с"));
-                    });
-                    if rule.metric == AlertMetric::ResidentGrowth { ui.small("Рост resident без снижения: равные значения допускаются; снижение начинает новый интервал. После события нужен новый рост."); }
-                    if matches!(rule.metric, AlertMetric::IoRead | AlertMetric::IoWrite) { ui.small("Windows I/O включает file/network/device, а не физический трафик конкретного накопителя."); }
-                    ui.separator();
-                });
-            }
-            if let Some(index) = remove { config.rules.remove(index); }
-            ui.horizontal(|ui| {
-                if ui.add_enabled(config.rules.len()<16, egui::Button::new("Добавить правило")).clicked() { config.rules.push(AlertRule::default()); }
-                if ui.button("Журнал событий").clicked() { show_journal = true; }
-            });
-            ui.small("Паузы, пропуски и неизвестные данные прерывают подтверждение. Событие сообщает измерение и интервал, а не доказанную причину тормозов.");
-        });
-        if self.settings.alerts != previous {
-            self.save_settings();
-        }
-        if show_journal {
-            self.alerts_open = true;
-        }
-        let report = self
-            .collector
-            .alerts
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        ui.label(if self.settings.alerts.enabled {
-            report.status.as_str()
-        } else {
-            "Правила выключены"
-        });
-        let delivery = self.collector.notification_status();
-        ui.small(format!(
-            "Рабочий стол: принято службой {}, пропущено {}",
-            delivery.accepted, delivery.dropped
-        ));
-        if let Some(error) = delivery.error {
-            ui.label(format!(
-                "Системное уведомление недоступно: {error}. События остаются в журнале."
-            ));
-        }
     }
 
     fn alert_windows(&mut self, ctx: &egui::Context) {
@@ -891,131 +842,33 @@ impl ActivityApp {
         });
     }
 
-    fn settings_screen(&mut self, ui: &mut egui::Ui) {
-        ui::card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.heading("Окно и запуск");
-            ui.separator();
-            if ui
-                .add_enabled_ui(self.tray.is_some(), |ui| {
-                    ui::switch(
-                        ui,
-                        &mut self.settings.close_to_tray,
-                        "Оставлять в трее при закрытии",
-                    )
-                })
-                .inner
-                .changed()
-            {
-                self.save_settings();
+    fn notification_settings(&mut self, ui: &mut egui::Ui) {
+        let before = self.settings.alerts.clone();
+        self.notification_editor
+            .show(ui, &mut self.settings.alerts, &mut self.alerts_open);
+        if before != self.settings.alerts {
+            self.save_settings();
+        }
+        if self.settings.alerts.enabled && !self.notification_editor.editing() {
+            let delivery = self.collector.notification_status();
+            if let Some(error) = delivery.error {
+                ui.colored_label(ui::RAM,format!("Уведомления рабочего стола недоступны: {error}. События остаются в журнале."));
             }
-            if self.tray.is_none() {
-                ui.label("Трей недоступен: закрытие окна завершит программу.");
-            }
-            #[cfg(target_os = "windows")]
-            {
-                ui.add_space(8.0);
-                self.startup_settings(ui);
-            }
-        });
-        ui.add_space(10.0);
-        ui::card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.heading("Мониторинг");
-            let previous = self.settings.poll_interval_ms;
-            ui.horizontal(|ui| {
-                ui.label("Интервал обновления");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("sampling-interval")
-                        .width(185.)
-                        .selected_text(format!("{} с", previous / 1000))
-                        .show_ui(ui, |ui| {
-                            for value in [1000, 2000, 5000] {
-                                ui.selectable_value(
-                                    &mut self.settings.poll_interval_ms,
-                                    value,
-                                    format!("{} с", value / 1000),
-                                );
-                            }
-                        });
-                });
+            ui.collapsing("Состояние доставки", |ui| {
+                let status = self
+                    .collector
+                    .alerts
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .status
+                    .clone();
+                ui.label(status);
+                ui.weak(format!(
+                    "Рабочий стол: принято службой {}, пропущено {}",
+                    delivery.accepted, delivery.dropped
+                ));
             });
-            if previous != self.settings.poll_interval_ms {
-                self.save_settings();
-            }
-            let mut enabled = self.settings.network_enabled();
-            if ui::switch(ui, &mut enabled, "Трафик по приложениям").changed() {
-                self.set_network(enabled);
-            }
-            if !enabled {
-                ui.label("Включение потребует подтверждения прав для сбора трафика.");
-            }
-        });
-        ui.add_space(10.0);
-        ui::card().show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.heading("История");
-            let mut changed =
-                ui::switch(ui, &mut self.settings.history_enabled, "Записывать историю").changed();
-            ui.horizontal(|ui| {
-                ui.label("Хранить");
-                let old = self.settings.history_retention_days;
-                egui::ComboBox::from_id_salt("history-retention")
-                    .selected_text(format!("{old} дн."))
-                    .show_ui(ui, |ui| {
-                        for days in [1, 3, 7] {
-                            ui.selectable_value(
-                                &mut self.settings.history_retention_days,
-                                days,
-                                format!("{days} дн."),
-                            );
-                        }
-                    });
-                changed |= old != self.settings.history_retention_days;
-            });
-            if changed {
-                self.save_settings();
-                self.history_ui.invalidate();
-            }
-            if self.history_service.view().status.error.is_some() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(crate::ui::RAM, "Не удалось записать историю");
-                    if ui.small_button("Подробнее").clicked() {
-                        self.diagnostics_open = true;
-                    }
-                });
-            }
-            if self.confirm_clear_history {
-                ui.colored_label(
-                    crate::ui::RAM,
-                    "Удалить всю историю? Восстановить её нельзя.",
-                );
-                ui.horizontal(|ui| {
-                    if ui.button("Удалить").clicked() {
-                        if self.history_service.clear() {
-                            self.history_ui.cleared();
-                            self.feedback = "Запрошено удаление истории".into();
-                        } else {
-                            self.feedback = "Не удалось удалить историю. Повторите попытку.".into();
-                        }
-                        self.confirm_clear_history = false;
-                    }
-                    if ui.button("Отмена").clicked() {
-                        self.confirm_clear_history = false;
-                    }
-                });
-            } else if ui.button("Очистить историю…").clicked() {
-                self.confirm_clear_history = true;
-            }
-        });
-        ui.add_space(10.0);
-        self.alert_settings(ui);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!("PC Activity Scanner {}", env!("CARGO_PKG_VERSION")));
-            if ui.button("Диагностика").clicked() {
-                self.diagnostics_open = true;
-            }
-        });
+        }
     }
 
     fn diagnostics(&mut self, ctx: &egui::Context, snap: &Snapshot) {
@@ -1261,33 +1114,43 @@ impl eframe::App for ActivityApp {
                     .fill(ui.visuals().panel_fill)
                     .inner_margin(egui::Margin::symmetric(28, 10)),
             )
-            .show(ui, |ui| match self.screen {
-                Screen::Overview => {
-                    egui::ScrollArea::vertical().id_salt("live").show(ui, |ui| {
-                        if self.settings.should_offer_network_setup() {
-                            self.network_controls(ui, true);
-                        }
-                        ui::dashboard::overview(ui, &snap, &self.history);
-                        ui::live_summary(ui, &snap);
-                        if !self.settings.should_offer_network_setup() {
-                            self.network_controls(ui, true);
-                        }
+            .show(ui, |ui| {
+                if matches!(
+                    self.screen,
+                    Screen::History | Screen::Compare | Screen::Settings
+                ) {
+                    ui.add_space(if ui.available_height() > 720. {
+                        22.
+                    } else {
+                        4.
                     });
                 }
-                Screen::History => {
-                    self.network_controls(ui, true);
-                    self.history_ui
-                        .show(ui, &self.history_service, HistoryMode::Applications)
-                }
-                Screen::Compare => {
-                    self.network_controls(ui, true);
-                    self.history_ui
-                        .show(ui, &self.history_service, HistoryMode::Compare)
-                }
-                Screen::Processes => self.process_screen(ui, &snap),
-                Screen::Temperatures => ui::temperatures::show(ui, &snap, &self.settings.alerts),
-                Screen::Settings => {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.settings_screen(ui));
+                match self.screen {
+                    Screen::Overview => {
+                        egui::ScrollArea::vertical().id_salt("live").show(ui, |ui| {
+                            if self.settings.should_offer_network_setup() {
+                                self.network_controls(ui, true);
+                            }
+                            ui::dashboard::overview(ui, &snap, &self.history);
+                            ui::live_summary(ui, &snap);
+                            if !self.settings.should_offer_network_setup() {
+                                self.network_controls(ui, true);
+                            }
+                        });
+                    }
+                    Screen::History => {
+                        self.history_ui
+                            .show(ui, &self.history_service, HistoryMode::Applications)
+                    }
+                    Screen::Compare => {
+                        self.history_ui
+                            .show(ui, &self.history_service, HistoryMode::Compare)
+                    }
+                    Screen::Processes => self.process_screen(ui, &snap),
+                    Screen::Temperatures => {
+                        ui::temperatures::show(ui, &snap, &self.settings.alerts)
+                    }
+                    Screen::Settings => self.settings_screen(ui),
                 }
             });
         self.connection_window(ui.ctx(), &snap);

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
-const MAX_RULES: usize = 16;
+pub(crate) const MAX_RULES: usize = 16;
 const MAX_STATES: usize = 32_768;
 const MAX_EVENTS: usize = 100;
 

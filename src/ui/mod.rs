@@ -1,6 +1,7 @@
 //! Pure presentation helpers; no sampling, persistence or subprocess control.
 pub mod dashboard;
 pub mod history;
+pub mod notifications;
 pub mod table;
 pub mod temperatures;
 use crate::model::{Snapshot, format_bytes};
@@ -37,9 +38,94 @@ pub fn choice(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
     ui.add(if active { button.fill(ACCENT) } else { button })
 }
 
-pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
-    let (r, mut response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.), egui::Sense::click());
+pub fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    let wide = ui.available_width() > 940.;
+    ui.add_space(if wide { 25. } else { 11. });
+    ui.horizontal_top(|ui| {
+        let width = ui.available_width() * 0.24;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 48.),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_width(width);
+                ui.add_space(12.);
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(if wide { 20. } else { 18. })
+                        .strong(),
+                );
+            },
+        );
+        ui.vertical(|ui| {
+            card()
+                .inner_margin(egui::Margin::symmetric(if wide { 24 } else { 17 }, 9))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    body(ui);
+                })
+        });
+    });
+}
+
+pub fn setting<R>(
+    ui: &mut egui::Ui,
+    label: &str,
+    caption: &str,
+    width: f32,
+    control: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let h = if ui.available_width() > 650. {
+        68.
+    } else {
+        56.
+    };
+    ui.horizontal(|ui| {
+        let label_width = (ui.available_width() - width - 10.).max(1.);
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_width(label_width);
+                ui.spacing_mut().item_spacing.y = 4.;
+                ui.add_space((h - 45.) / 2.);
+                ui.label(egui::RichText::new(label).size(17.).color(TEXT));
+                ui.label(egui::RichText::new(caption).size(14.).color(MUTED));
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, h),
+            egui::Layout::right_to_left(egui::Align::Center),
+            control,
+        )
+        .inner
+    })
+    .inner
+}
+
+pub fn link_row(ui: &mut egui::Ui, label: &str, caption: &str, status: &str) -> bool {
+    let start = ui.next_widget_position();
+    setting(ui, label, caption, 155., |ui| {
+        ui.label(egui::RichText::new("›").size(25.).color(MUTED));
+        ui.colored_label(ACCENT, status);
+    });
+    let rect = egui::Rect::from_min_max(start, ui.min_rect().right_bottom());
+    let response = ui.interact(rect, ui.scope_id().with(label), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_stroke(rect.expand(3.), 6, (1., ACCENT), egui::StrokeKind::Inside);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+pub fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str, caption: &str) -> egui::Response {
+    setting(ui, label, caption, 46., |ui| switch(ui, value, label))
+}
+
+fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    let (r, mut response) = ui.allocate_exact_size(egui::vec2(46., 42.), egui::Sense::click());
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
@@ -48,13 +134,6 @@ pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Respons
         egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
     });
     let p = ui.painter();
-    p.text(
-        r.left_center(),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(16.),
-        TEXT,
-    );
     let center = r.right_center() - egui::vec2(23., 0.);
     p.rect_filled(
         egui::Rect::from_center_size(center, egui::vec2(46., 26.)),

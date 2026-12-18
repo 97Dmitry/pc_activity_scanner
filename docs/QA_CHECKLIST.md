@@ -3,7 +3,7 @@
 This project is not declared production-ready until the following pass on actual machines and the results are recorded in a release issue.
 
 ## Build / startup
-- [ ] Compare all six screens against the Figma reference at 1440×900 and
+- [ ] Compare navigation, Overview, Processes and Sensors against the Figma reference at 1440×900 and
   resize to 960×600. Check icon rail tooltips, scrolling, pause/resume,
   events, quit, process filters, CSV and settings toggles.
 - [ ] With no GPU data, check for a dash and no synthetic line. Pause and
@@ -54,6 +54,13 @@ This project is not declared production-ready until the following pass on actual
 - [ ] 5/15/30-minute, 1/6/12/24-hour and weekly ranges and Earlier/Later/Now select the displayed window; exited apps remain inspectable.
 - [ ] Ranking identifies executables with equal names/different paths, and distinguishes CPU contribution from observed-time CPU average.
 - [ ] Select an app, inspect CPU/RAM/GPU/network plots, compare up to four apps, change metrics and search.
+- [ ] At 960×600 and 1440×900 scroll a long app list to the end. Search and
+  sorting stay visible, filtering resets the scroll without clearing selections.
+  Remove a filtered-out app from the footer. Ctrl+F focuses search. Compare
+  requires two apps. Back from the chart restores selection, scroll and filters.
+- [ ] Settings opens on General. Check separate history and notification pages.
+  Disabled alerts hide conditions. Edit or add one condition, cancel, then
+  reopen and save; verify only saved values reach the collector after restart.
 - [ ] Check four apps consecutively without reopening the picker. Verify rows
   stay in place during loading, a fifth is disabled, and unchecking one allows
   a replacement. Verify the chart and CSV reflect the final selection.
