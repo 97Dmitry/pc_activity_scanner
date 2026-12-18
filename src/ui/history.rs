@@ -8,18 +8,22 @@ use eframe::egui;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod workspace;
+
 pub const GPU: egui::Color32 = super::COLORS[1];
 pub const NETWORK: egui::Color32 = egui::Color32::from_rgb(95, 211, 163);
-const APP_COLORS: [egui::Color32; 4] = super::COLORS;
+const APP_COLORS: [egui::Color32; 4] = [GPU, super::COLORS[2], ACCENT, RAM];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HistoryMode {
     Applications,
     Compare,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Ranking {
+    #[default]
     Cpu,
+    Activity,
     Contribution,
     Ram,
     Traffic,
@@ -80,11 +84,12 @@ pub struct HistoryUi {
     intent: Option<QueryIntent>,
     pending_zoom: Option<(i64, i64)>,
     last_request: Option<Instant>,
-    search: String,
-    ranking: Ranking,
+    pickers: [workspace::Picker; 2],
+    show_chart: [bool; 2],
     selected: Option<i64>,
     compare: Vec<i64>,
-    compare_metric: Metric,
+    metric: Metric,
+    details: bool,
     export: Option<mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     pub feedback: Option<String>,
     pub diagnostics_requested: bool,
@@ -101,11 +106,12 @@ impl Default for HistoryUi {
             intent: None,
             pending_zoom: None,
             last_request: None,
-            search: String::new(),
-            ranking: Ranking::Contribution,
+            pickers: Default::default(),
+            show_chart: [false; 2],
             selected: None,
             compare: Vec::new(),
-            compare_metric: Metric::Cpu,
+            metric: Metric::Cpu,
+            details: false,
             export: None,
             feedback: None,
             diagnostics_requested: false,
@@ -118,6 +124,7 @@ impl HistoryUi {
         self.last_request = None;
     }
     pub fn cleared(&mut self) {
+        self.show_chart = [false; 2];
         self.selected = None;
         self.compare.clear();
         self.displayed = None;
@@ -126,7 +133,8 @@ impl HistoryUi {
     fn request(&mut self, service: &HistoryService, mode: HistoryMode) {
         let ids = match mode {
             HistoryMode::Applications => self.selected.into_iter().collect(),
-            HistoryMode::Compare => self.compare.clone(),
+            HistoryMode::Compare if self.show_chart[1] => self.compare.clone(),
+            HistoryMode::Compare => Vec::new(),
         };
         let intent = QueryIntent {
             seconds: self.seconds,
@@ -162,13 +170,18 @@ impl HistoryUi {
     }
     fn set_intent(&mut self, intent: QueryIntent) {
         if self.intent.as_ref() != Some(&intent) {
+            if self
+                .intent
+                .as_ref()
+                .is_some_and(|old| old.mode != intent.mode)
+            {
+                self.details = false;
+                self.metric = Metric::Cpu;
+            }
             // The ranking covers all apps, independent of the requested series.
-            let reuse_ranking = intent.mode == HistoryMode::Compare
-                && self.intent.as_ref().is_some_and(|old| {
-                    old.mode == intent.mode
-                        && old.seconds == intent.seconds
-                        && old.end == intent.end
-                });
+            let reuse_ranking = self.intent.as_ref().is_some_and(|old| {
+                old.mode == intent.mode && old.seconds == intent.seconds && old.end == intent.end
+            });
             if !reuse_ranking {
                 self.displayed = None;
             }
@@ -210,14 +223,31 @@ impl HistoryUi {
     }
     pub fn show(&mut self, ui: &mut egui::Ui, service: &HistoryService, mode: HistoryMode) {
         self.poll_export();
-        self.toolbar(ui);
+        let comparing = mode == HistoryMode::Compare;
+        let index = usize::from(comparing);
+        if self.show_chart[index]
+            && (ui
+                .button(if comparing {
+                    "‹  Изменить выбор"
+                } else {
+                    "‹  История"
+                })
+                .clicked()
+                || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            self.show_chart[index] = false;
+            self.details = false;
+            if !comparing {
+                self.selected = None;
+            }
+        }
+        self.toolbar(ui, comparing);
         self.request(service, mode);
         let latest = service.view();
         self.accept_view(Arc::clone(&latest));
         let displayed = self.displayed.clone();
         let matching = displayed.is_some();
-        let series_ready =
-            mode != HistoryMode::Compare || self.query.application_ids == self.compare;
+        let series_ready = self.series_ready(mode);
         let view = displayed.as_ref().unwrap_or(&latest);
         let (display_from, display_to) = if matching {
             (self.query.from, self.query.to)
@@ -228,7 +258,7 @@ impl HistoryUi {
             )
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(
+            let range = ui.label(
                 egui::RichText::new(format!(
                     "{} — {}",
                     time(display_from, "%d.%m %H:%M"),
@@ -236,6 +266,15 @@ impl HistoryUi {
                 ))
                 .color(MUTED),
             );
+            if let (Some(first), Some(last)) =
+                (view.data.earliest_timestamp, view.data.latest_timestamp)
+            {
+                range.on_hover_text(format!(
+                    "Доступная история: {} — {}",
+                    time(first, "%d.%m %H:%M"),
+                    time(last, "%d.%m %H:%M")
+                ));
+            }
             if matching {
                 ui.label(
                     egui::RichText::new(format!(
@@ -248,42 +287,35 @@ impl HistoryUi {
                     .color(MUTED),
                 );
             }
-            if ui
-                .add_enabled(
-                    matching
-                        && series_ready
-                        && !view.data.systems.is_empty()
-                        && self.export.is_none(),
-                    egui::Button::new(if self.export.is_some() {
-                        "Сохранение…"
-                    } else {
-                        "Экспорт истории CSV"
-                    }),
-                )
-                .clicked()
-            {
-                let (tx, rx) = mpsc::sync_channel(1);
-                let query = self.query.clone();
-                let view = Arc::clone(view);
-                std::thread::spawn(move || {
-                    let _ = tx.send(export_history(&query, &view));
-                });
-                self.export = Some(rx);
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if comparing && !self.show_chart[1] {
+                    ui.weak("Выберите от 2 до 4 приложений");
+                    return;
+                }
+                if ui
+                    .add_enabled(
+                        matching
+                            && series_ready
+                            && !view.data.systems.is_empty()
+                            && self.export.is_none(),
+                        egui::Button::new(if self.export.is_some() {
+                            "Сохранение…"
+                        } else {
+                            "Экспорт CSV"
+                        }),
+                    )
+                    .clicked()
+                {
+                    let (tx, rx) = mpsc::sync_channel(1);
+                    let query = self.query.clone();
+                    let view = Arc::clone(view);
+                    std::thread::spawn(move || {
+                        let _ = tx.send(export_history(&query, &view));
+                    });
+                    self.export = Some(rx);
+                }
+            });
         });
-        if let (Some(first), Some(last)) =
-            (view.data.earliest_timestamp, view.data.latest_timestamp)
-        {
-            ui.label(
-                egui::RichText::new(format!(
-                    "Доступная история: {} — {}",
-                    time(first, "%d.%m %H:%M"),
-                    time(last, "%d.%m %H:%M")
-                ))
-                .small()
-                .color(MUTED),
-            );
-        }
         ui.add_space(8.0);
         if latest.status.error.is_some() {
             ui.horizontal_wrapped(|ui| {
@@ -336,658 +368,13 @@ impl HistoryUi {
             ui.label(if view.status.enabled { "История появляется во время работы приложения. Выберите другой период или дождитесь записи первого интервала." } else { "Запись выключена. Сохранённые периоды доступны; включить запись можно в настройках." });
             return;
         }
-        egui::ScrollArea::vertical()
-            .id_salt("historical-content")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                match mode {
-                    HistoryMode::Applications => {
-                        super::card().show(ui,|ui|self.overview(ui,&view.data));
-                        ui.add_space(10.);
-                        super::card().show(ui,|ui|{
-                            ui.heading("Активность приложений");
-                            self.applications(ui,&view.data,false);
-                        });
-                    }
-                    HistoryMode::Compare => self.comparison(ui, &view.data),
-                }
-                egui::CollapsingHeader::new("Дополнительные измерения: I/O, GPU и память")
-                    .show(ui, |ui| {
-                        ui.small("Среднее и пик относятся только к указанному времени покрытия. Пустой показатель не равен нулю.");
-                        for app in &view.data.applications {
-                            if !app.metrics.is_empty() && (mode == HistoryMode::Applications || self.compare.contains(&app.id)) {
-                                ui.strong(&app.name);
-                                extra_metrics(ui, ("app-extra", app.id), &app.metrics);
-                            }
-                        }
-                        for device in &view.data.devices {
-                            ui.strong(&device.name).on_hover_text(&device.id);
-                            extra_metrics(ui, ("device-extra", &device.id), &device.metrics);
-                        }
-                    });
-            });
+        self.workspace(ui, &view.data, mode);
         if let Some((from, to)) = self.pending_zoom.take() {
             self.seconds = to - from;
             self.end = Some(to);
             self.invalidate();
             ui.ctx().request_repaint();
         }
-    }
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            for (seconds, label) in [(3600, "За час"), (86400, "За сутки"), (604800, "За неделю")]
-            {
-                if super::choice(ui, self.seconds == seconds, label).clicked() {
-                    self.seconds = seconds;
-                    self.invalidate();
-                }
-            }
-            egui::ComboBox::from_id_salt("history-period")
-                .selected_text(duration(self.seconds as f64))
-                .show_ui(ui, |ui| {
-                    for (seconds, label) in [
-                        (300, "5 минут"),
-                        (900, "15 минут"),
-                        (1800, "30 минут"),
-                        (3600, "1 час"),
-                        (21600, "6 часов"),
-                        (43200, "12 часов"),
-                        (86400, "24 часа"),
-                    ] {
-                        if ui
-                            .selectable_value(&mut self.seconds, seconds, label)
-                            .changed()
-                        {
-                            self.invalidate();
-                        }
-                    }
-                });
-            ui.separator();
-            if ui
-                .button("‹ Раньше")
-                .on_hover_text("Предыдущий период той же длины")
-                .clicked()
-            {
-                self.end =
-                    Some(self.end.unwrap_or_else(|| chrono::Utc::now().timestamp()) - self.seconds);
-                self.invalidate();
-            }
-            if ui
-                .add_enabled(self.end.is_some(), egui::Button::new("Позже ›"))
-                .on_hover_text("Следующий период той же длины")
-                .clicked()
-            {
-                let next = self.end.unwrap() + self.seconds;
-                self.end = (next < chrono::Utc::now().timestamp()).then_some(next);
-                self.invalidate();
-            }
-            if ui
-                .selectable_label(self.end.is_none(), "Сейчас")
-                .on_hover_text("Следить за последними измерениями")
-                .clicked()
-            {
-                self.end = None;
-                self.invalidate();
-            }
-            if ui.button("Сброс: 15 минут").clicked() {
-                self.seconds = 900;
-                self.end = None;
-                self.invalidate();
-            }
-        });
-        ui.label(
-            egui::RichText::new(
-                "Выделите участок графика мышью, чтобы приблизить время на всех графиках.",
-            )
-            .color(MUTED),
-        );
-    }
-    fn overview(&mut self, ui: &mut egui::Ui, data: &HistoryData) {
-        ui.heading("Ресурсы за период");
-        let mut lines = vec![ChartLine {
-            metric: Metric::Cpu,
-            name: "CPU",
-            points: &data.systems,
-            color: ACCENT,
-        }];
-        if data.systems.iter().any(|p| p.gpu_avg.is_some()) {
-            lines.push(ChartLine {
-                metric: Metric::Gpu,
-                name: "GPU",
-                points: &data.systems,
-                color: GPU,
-            });
-        }
-        if data.ram_total_bytes > 0 {
-            lines.push(ChartLine {
-                metric: Metric::RamPercent(data.ram_total_bytes),
-                name: "Память",
-                points: &data.systems,
-                color: super::COLORS[2],
-            });
-        }
-        ui.horizontal(|ui| {
-            for l in &lines {
-                ui.colored_label(l.color, l.name);
-            }
-        });
-        plot(
-            ui,
-            "Загрузка",
-            &lines,
-            Metric::Cpu,
-            &self.query,
-            &mut self.pending_zoom,
-            150.0,
-        );
-        ui.collapsing(
-            "Память, трафик и вклад приложений",
-            |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Установлено памяти: {}",
-                        format_bytes(data.ram_total_bytes)
-                    ))
-                    .small()
-                    .color(MUTED),
-                );
-                plot(
-                    ui,
-                    "Оперативная память",
-                    &[ChartLine {
-                        metric: Metric::Ram,
-                        name: "RAM",
-                        points: &data.systems,
-                        color: super::COLORS[2],
-                    }],
-                    Metric::Ram,
-                    &self.query,
-                    &mut self.pending_zoom,
-                    130.0,
-                );
-                ui.columns(2, |cols| {
-                    plot(
-                        &mut cols[0],
-                        "Получение",
-                        &[ChartLine {
-                            metric: Metric::Download,
-                            name: "Получение",
-                            points: &data.systems,
-                            color: NETWORK,
-                        }],
-                        Metric::Download,
-                        &self.query,
-                        &mut self.pending_zoom,
-                        110.0,
-                    );
-                    plot(
-                        &mut cols[1],
-                        "Отправка",
-                        &[ChartLine {
-                            metric: Metric::Upload,
-                            name: "Отправка",
-                            points: &data.systems,
-                            color: NETWORK,
-                        }],
-                        Metric::Upload,
-                        &self.query,
-                        &mut self.pending_zoom,
-                        110.0,
-                    );
-                });
-                ui.add_space(12.0);
-                ui.heading("Приложения с наибольшим вкладом CPU");
-                let mut apps: Vec<_> = data
-                    .applications
-                    .iter()
-                    .filter(|a| a.cpu_seconds.is_some())
-                    .collect();
-                apps.sort_by(|a, b| {
-                    b.cpu_seconds
-                        .unwrap_or(-1.0)
-                        .total_cmp(&a.cpu_seconds.unwrap_or(-1.0))
-                });
-                let total = apps.iter().filter_map(|a| a.cpu_seconds).sum::<f64>();
-                for app in apps.iter().take(5) {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([190.0, 22.0], egui::Label::new(&app.name).truncate())
-                            .on_hover_text(&app.executable);
-                        ui.add(
-                            egui::ProgressBar::new(if total > 0.0 {
-                                (app.cpu_seconds.unwrap_or(0.0) / total) as f32
-                            } else {
-                                0.0
-                            })
-                            .desired_width(180.0)
-                            .fill(ACCENT),
-                        );
-                        // Keep the value outside the fill: one text color cannot contrast
-                        // with both the bright filled area and the dark empty area.
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{:.1}% вклада",
-                                if total > 0.0 {
-                                    app.cpu_seconds.unwrap_or(0.0) / total * 100.0
-                                } else {
-                                    0.0
-                                }
-                            ))
-                            .strong(),
-                        );
-                        ui.label(format!(
-                            "сред. {}   пик {}",
-                            super::format_pct(app.cpu_avg.map(|v| v as f32)),
-                            super::format_pct(app.cpu_peak.map(|v| v as f32))
-                        ));
-                    });
-                }
-            },
-        );
-    }
-    fn applications(&mut self, ui: &mut egui::Ui, data: &HistoryData, comparing: bool) {
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Поиск приложения или пути…")
-                    .desired_width(260.0),
-            );
-            egui::ComboBox::from_id_salt("history-ranking")
-                .selected_text(match self.ranking {
-                    Ranking::Cpu => "CPU: среднее",
-                    Ranking::Contribution => "CPU: вклад",
-                    Ranking::Ram => "RAM: пик",
-                    Ranking::Traffic => "Трафик",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.ranking, Ranking::Cpu, "CPU: среднее");
-                    ui.selectable_value(&mut self.ranking, Ranking::Contribution, "CPU: вклад");
-                    ui.selectable_value(&mut self.ranking, Ranking::Ram, "RAM: пик");
-                    ui.selectable_value(&mut self.ranking, Ranking::Traffic, "Трафик");
-                });
-            ui.label(
-                egui::RichText::new(format!(
-                    "{} приложений, включая завершённые",
-                    data.applications.len()
-                ))
-                .small()
-                .color(MUTED),
-            );
-        });
-        ui.label(egui::RichText::new("Средние CPU/RAM рассчитаны за доступные измерения; их покрытие показано при наведении. Время присутствия не гарантирует доступность метрики.").small().color(MUTED));
-        let total_cpu = data
-            .applications
-            .iter()
-            .filter_map(|app| app.cpu_seconds)
-            .sum::<f64>();
-        let query = self.search.to_lowercase();
-        let mut apps: Vec<_> = data
-            .applications
-            .iter()
-            .filter(|a| {
-                a.name.to_lowercase().contains(&query)
-                    || a.executable.to_lowercase().contains(&query)
-            })
-            .collect();
-        apps.sort_by(|a, b| {
-            let score = |a: &ApplicationSummary| match self.ranking {
-                Ranking::Cpu => a.cpu_avg,
-                Ranking::Contribution => a.cpu_seconds,
-                Ranking::Ram => a.ram_peak.map(|v| v as f64),
-                Ranking::Traffic => a.downloaded_bytes.zip(a.uploaded_bytes).map(|(d, u)| d + u),
-            };
-            score(b)
-                .unwrap_or(-1.0)
-                .total_cmp(&score(a).unwrap_or(-1.0))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        if !comparing
-            && self.selected.is_none()
-            && let Some(first) = apps.first()
-        {
-            self.selected = Some(first.id);
-            self.invalidate();
-            ui.ctx().request_repaint();
-        }
-        ui.add_space(6.0);
-        egui::ScrollArea::horizontal()
-            .id_salt("history-ranking-x")
-            .show(ui, |ui| {
-                ui.set_min_width(1000.0);
-                use egui_extras::{Column, TableBuilder};
-                TableBuilder::new(ui)
-                    .id_salt("history-ranking-table")
-                    .striped(false)
-                    .resizable(true)
-                    .max_scroll_height(if comparing { 180.0 } else { 250.0 })
-                    .column(Column::initial(210.0).at_least(170.0))
-                    .column(Column::initial(135.0))
-                    .column(Column::initial(95.0))
-                    .column(Column::initial(160.0))
-                    .column(Column::initial(155.0))
-                    .column(Column::initial(140.0))
-                    .header(36.0, |mut header| {
-                        for text in [
-                            "Приложение / путь",
-                            "CPU сред. / пик",
-                            "Вклад CPU",
-                            "RAM сред. / пик",
-                            "Получено / отдано",
-                            "Время / покрытие",
-                        ] {
-                            header.col(|ui| {
-                                ui.strong(text);
-                            });
-                        }
-                    })
-                    .body(|body| {
-                        body.rows(42.0, apps.len(), |mut row| {
-                            let app = apps[row.index()];
-                            row.col(|ui| {
-                                let selected = if comparing {
-                                    self.compare.contains(&app.id)
-                                } else {
-                                    self.selected == Some(app.id)
-                                };
-                                 let mut checked = selected;
-                                 let response = if comparing {
-                                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                     ui.add_enabled(
-                                         selected || self.compare.len() < MAX_COMPARISON_APPS,
-                                         egui::Checkbox::new(&mut checked, &app.name),
-                                     )
-                                 } else {
-                                     ui.add(egui::Button::selectable(selected, &app.name).truncate())
-                                 };
-                                if response
-                                    .on_hover_text(if app.executable.is_empty() {
-                                        "Путь недоступен; идентификация по имени"
-                                    } else {
-                                        &app.executable
-                                    })
-                                    .clicked()
-                                {
-                                    if comparing {
-                                        if selected {
-                                            self.compare.retain(|id| *id != app.id);
-                                        } else {
-                                            self.compare.push(app.id);
-                                        }
-                                    } else {
-                                        self.selected = Some(app.id);
-                                    }
-                                     self.invalidate();
-                                     ui.ctx().request_repaint();
-                                }
-                            });
-                            row.col(|ui| {
-                                ui.colored_label(
-                                    ACCENT,
-                                    format!("{} / {}", super::format_pct(app.cpu_avg.map(|v| v as f32)), super::format_pct(app.cpu_peak.map(|v| v as f32))),
-                                );
-                            })
-                            .1
-                            .on_hover_text(format!("Вклад: {} CPU·с. Покрытие CPU {:.1} с, RAM {:.1} с", app.cpu_seconds.map(|v| format!("{v:.1}")).unwrap_or_else(|| "—".into()), app.cpu_observed_secs, app.ram_observed_secs));
-                            row.col(|ui| {
-                                ui.label(super::format_pct(app.cpu_seconds.map(|value| if total_cpu > 0.0 { (value / total_cpu * 100.0) as f32 } else { 0.0 })));
-                            })
-                            .1
-                            .on_hover_text(
-                                "Доля CPU относительно всех приложений за выбранный период",
-                            );
-                            row.col(|ui| {
-                                ui.colored_label(
-                                    RAM,
-                                    format!(
-                                        "{} / {}",
-                                        optional_bytes(app.ram_avg),
-                                        optional_bytes(app.ram_peak.map(|v| v as f64))
-                                    ),
-                                );
-                            });
-                            row.col(|ui| {
-                                ui.colored_label(
-                                    NETWORK,
-                                    format!(
-                                        "{} / {}",
-                                        optional_bytes(app.downloaded_bytes),
-                                        optional_bytes(app.uploaded_bytes)
-                                    ),
-                                );
-                            })
-                            .1
-                            .on_hover_text(if app.network_observed_secs > 0.0 {
-                                format!("Сеть наблюдалась {}. Сумма относится только к измеренным интервалам.", duration(app.network_observed_secs))
-                            } else {
-                                "Трафик этого приложения не измерялся в выбранном периоде. Сбор можно включить на основном экране; прошлый трафик восстановить нельзя.".into()
-                            });
-                            row.col(|ui| {
-                                ui.label(format!(
-                                    "{} / {:.1}%",
-                                    duration(app.observed_secs),
-                                    coverage(app.observed_secs, self.query.to - self.query.from)
-                                ));
-                            });
-                        });
-                    });
-            });
-        if apps.is_empty() {
-            ui.label("Приложения не найдены. Измените поиск.");
-        }
-        if !comparing {
-            ui.add_space(14.0);
-            if let Some(id) = self.selected {
-                if let Some(app) = data.applications.iter().find(|a| a.id == id) {
-                    ui.heading(&app.name);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Наблюдалось {}; последнее измерение {}",
-                            duration(app.observed_secs),
-                            time(app.last_seen, "%d.%m %H:%M:%S")
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new(if app.executable.is_empty() {
-                                "Путь недоступен; идентификация по имени"
-                            } else {
-                                &app.executable
-                            })
-                            .small()
-                            .color(MUTED),
-                        );
-                        if !app.executable.is_empty()
-                            && ui.small_button("Копировать путь").clicked()
-                        {
-                            ui.ctx().copy_text(app.executable.clone());
-                        }
-                    });
-                    if let Some(series) = data.series.iter().find(|s| s.application.id == id) {
-                        let line = [ChartLine {
-                            metric: Metric::Cpu,
-                            name: &app.name,
-                            points: &series.points,
-                            color: ACCENT,
-                        }];
-                        plot(
-                            ui,
-                            "CPU",
-                            &line,
-                            Metric::Cpu,
-                            &self.query,
-                            &mut self.pending_zoom,
-                            125.0,
-                        );
-                        plot(
-                            ui,
-                            "Оперативная память",
-                            &[ChartLine {
-                                metric: Metric::Ram,
-                                name: &app.name,
-                                points: &series.points,
-                                color: RAM,
-                            }],
-                            Metric::Ram,
-                            &self.query,
-                            &mut self.pending_zoom,
-                            125.0,
-                        );
-                        ui.columns(2, |cols| {
-                            plot(
-                                &mut cols[0],
-                                "GPU",
-                                &[ChartLine {
-                                    metric: Metric::Gpu,
-                                    name: &app.name,
-                                    points: &series.points,
-                                    color: GPU,
-                                }],
-                                Metric::Gpu,
-                                &self.query,
-                                &mut self.pending_zoom,
-                                105.0,
-                            );
-                            plot(
-                                &mut cols[1],
-                                "Получение",
-                                &[ChartLine {
-                                    metric: Metric::Download,
-                                    name: &app.name,
-                                    points: &series.points,
-                                    color: NETWORK,
-                                }],
-                                Metric::Download,
-                                &self.query,
-                                &mut self.pending_zoom,
-                                105.0,
-                            );
-                        });
-                    } else {
-                        ui.label("Загружаем временной ряд приложения…");
-                    }
-                } else {
-                    ui.label("Выбранное приложение отсутствует в этом периоде. Выберите другое.");
-                    if ui.small_button("Снять выбор").clicked() {
-                        self.selected = None;
-                        self.invalidate();
-                    }
-                }
-            } else {
-                ui.label(
-                    egui::RichText::new("Выберите приложение для графиков CPU, RAM, GPU и сети.")
-                        .color(MUTED),
-                );
-            }
-        }
-    }
-    fn comparison(&mut self, ui: &mut egui::Ui, data: &HistoryData) {
-        let missing: Vec<_> = self
-            .compare
-            .iter()
-            .copied()
-            .filter(|id| !data.applications.iter().any(|app| app.id == *id))
-            .collect();
-        if !missing.is_empty() {
-            self.compare.retain(|id| !missing.contains(id));
-            self.invalidate();
-            ui.label("Приложение без данных в этом периоде исключено из сравнения.");
-        }
-        super::card().show(ui, |ui| {
-            ui.heading(format!(
-                "Выбранные приложения   ·   {} из {MAX_COMPARISON_APPS}",
-                self.compare.len()
-            ));
-            self.applications(ui, data, true);
-        });
-        ui.add_space(10.);
-        ui.horizontal_wrapped(|ui| {
-            for (metric, label) in [
-                (Metric::Cpu, "CPU"),
-                (Metric::Ram, "RAM"),
-                (Metric::Gpu, "GPU"),
-                (Metric::Download, "Получение"),
-                (Metric::Upload, "Отправка"),
-            ] {
-                if super::choice(ui, self.compare_metric == metric, label).clicked() {
-                    self.compare_metric = metric;
-                }
-            }
-        });
-        let lines: Vec<_> = self
-            .compare
-            .iter()
-            .enumerate()
-            .filter_map(|(i, id)| {
-                data.series
-                    .iter()
-                    .find(|s| s.application.id == *id)
-                    .map(|s| ChartLine {
-                        metric: self.compare_metric,
-                        name: &s.application.name,
-                        points: &s.points,
-                        color: APP_COLORS[i],
-                    })
-            })
-            .collect();
-        super::card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                for line in &lines {
-                    ui.colored_label(line.color, line.name);
-                }
-            });
-            const CHART_HEIGHT: f32 = 235.0;
-            if self.compare.is_empty() || self.query.application_ids != self.compare {
-                ui.label(if self.compare.is_empty() {
-                    "Отметьте до четырёх приложений в таблице выше."
-                } else {
-                    "Ожидание данных для выбранных приложений…"
-                });
-                ui.add_space(CHART_HEIGHT);
-            } else {
-                plot(
-                    ui,
-                    "Ресурсы на одной временной шкале",
-                    &lines,
-                    self.compare_metric,
-                    &self.query,
-                    &mut self.pending_zoom,
-                    CHART_HEIGHT,
-                );
-            }
-            let mut remove = None;
-            for (i, id) in self.compare.iter().enumerate() {
-                if let Some(app) = data.applications.iter().find(|app| app.id == *id) {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [ui.available_width() * 0.30, 36.],
-                            egui::Label::new(egui::RichText::new(&app.name).color(APP_COLORS[i]))
-                                .truncate(),
-                        )
-                        .on_hover_text(&app.executable);
-                        ui.label(format!(
-                            "CPU  {}",
-                            super::format_pct(app.cpu_avg.map(|v| v as f32))
-                        ));
-                        ui.label(format!(
-                            "Пик RAM  {}",
-                            super::format_optional_bytes(app.ram_peak)
-                        ));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Убрать").clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    });
-                }
-            }
-            if let Some(i) = remove {
-                self.compare.remove(i);
-                self.invalidate();
-            }
-        });
     }
 }
 
@@ -1087,18 +474,20 @@ fn plot(
     query: &HistoryQuery,
     zoom: &mut Option<(i64, i64)>,
     height: f32,
-) {
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.strong(title);
-        if lines.len() == 1
-            && let Some(last) = lines
-                .first()
-                .and_then(|l| l.points.iter().rev().find_map(|p| metric.value(p)))
-        {
-            ui.label(egui::RichText::new(metric.format(last)).color(lines[0].color));
-        }
-    });
+) -> Option<i64> {
+    if !title.is_empty() {
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.strong(title);
+            if lines.len() == 1
+                && let Some(last) = lines
+                    .first()
+                    .and_then(|l| l.points.iter().rev().find_map(|p| metric.value(p)))
+            {
+                ui.label(egui::RichText::new(metric.format(last)).color(lines[0].color));
+            }
+        });
+    }
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(160.0), height + 39.0),
         egui::Sense::click_and_drag(),
@@ -1124,7 +513,7 @@ fn plot(
             area.bottom() - (v / max).clamp(0.0, 1.0) as f32 * area.height(),
         )
     };
-    for fraction in [0.0, 0.5, 1.0] {
+    for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
         let y = area.bottom() - fraction * area.height();
         painter.line_segment(
             [egui::pos2(area.left(), y), egui::pos2(area.right(), y)],
@@ -1138,7 +527,7 @@ fn plot(
             MUTED,
         );
     }
-    let tick_count = ((area.width() / 100.0).floor() as usize).clamp(1, 4);
+    let tick_count = ((area.width() / 116.0).floor() as usize).clamp(1, 8);
     for tick in 0..=tick_count {
         let fraction = tick as f32 / tick_count as f32;
         let x = area.left() + fraction * area.width();
@@ -1221,8 +610,7 @@ fn plot(
         ui.ctx().data_mut(|data| data.remove::<i64>(drag_id));
     }
     if let Some(pointer) = response.hover_pos().filter(|p| area.contains(*p)) {
-        let timestamp =
-            query.from + (((pointer.x - area.left()) / area.width()) as f64 * span) as i64;
+        let timestamp = timestamp_at(pointer.x).min(query.to - 1);
         let bucket = timestamp.div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS;
         let crosshair_x = position(bucket, 0.0).x;
         painter.line_segment(
@@ -1263,7 +651,9 @@ fn plot(
                 }
             }
         });
+        return Some(bucket);
     }
+    None
 }
 
 fn extra_metrics(
@@ -1334,6 +724,85 @@ mod tests {
         assert_eq!(history.displayed.as_ref().unwrap().request_id, 2);
     }
     #[test]
+    fn comparison_uses_desktop_height_for_visible_choices() {
+        let ctx = egui::Context::default();
+        super::super::configure(&ctx);
+        let data = HistoryData {
+            applications: (1..=60)
+                .map(|id| ApplicationSummary {
+                    id,
+                    name: format!("choice-{id}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut history = HistoryUi::default();
+        for height in [380., 680.] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(820., height),
+                    )),
+                    ..Default::default()
+                },
+                |ui| history.workspace(ui, &data, HistoryMode::Compare),
+            );
+            output.textures_delta.clear();
+            let visible = output.shapes.iter().filter(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text().starts_with("choice-") && s.clip_rect.contains(t.pos)
+            )).count();
+            assert!(
+                visible >= if height > 600. { 8 } else { 5 },
+                "visible: {visible}"
+            );
+        }
+    }
+    #[test]
+    fn compact_comparison_keeps_all_four_remove_controls_in_view() {
+        let ctx = egui::Context::default();
+        super::super::configure(&ctx);
+        let data = HistoryData {
+            applications: (1..=4)
+                .map(|id| ApplicationSummary {
+                    id,
+                    name: format!("very-long-application-name-number-{id}.exe"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut history = HistoryUi {
+            compare: vec![1, 2, 3, 4],
+            query: HistoryQuery {
+                from: 0,
+                to: 900,
+                application_ids: vec![1, 2, 3, 4],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(830., 398.),
+                )),
+                ..Default::default()
+            },
+            |ui| history.workspace(ui, &data, HistoryMode::Compare),
+        );
+        output.textures_delta.clear();
+        let visible = output.shapes.iter().filter(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "×" && s.clip_rect.contains(t.pos + t.galley.size())
+        )).count();
+        assert_eq!(visible, 4);
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(t) if t.galley.text() == "Сравнить" && s.clip_rect.contains(t.pos + t.galley.size())
+        )));
+    }
+    #[test]
     fn comparison_checkboxes_stay_in_place_and_allow_replacement_at_limit() {
         let ctx = egui::Context::default();
         let data = HistoryData {
@@ -1358,7 +827,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    history.comparison(ui, &data);
+                    history.workspace(ui, &data, HistoryMode::Compare);
                 },
             );
             output.textures_delta.clear();
@@ -1402,6 +871,36 @@ mod tests {
         }
     }
     #[test]
+    fn history_selection_reuses_list_but_blocks_previous_series_and_csv() {
+        let mut intent = QueryIntent {
+            seconds: 900,
+            end: None,
+            mode: HistoryMode::Applications,
+            ids: vec![1],
+        };
+        let mut history = HistoryUi {
+            selected: Some(1),
+            intent: Some(intent.clone()),
+            query: HistoryQuery {
+                application_ids: vec![1],
+                ..Default::default()
+            },
+            displayed: Some(Arc::new(HistoryView::default())),
+            ..Default::default()
+        };
+        assert!(history.series_ready(HistoryMode::Applications));
+        history.selected = Some(2);
+        intent.ids = vec![2];
+        history.set_intent(intent);
+        assert!(history.displayed.is_some());
+        assert!(!history.series_ready(HistoryMode::Applications));
+        history.selected = None;
+        assert!(!history.series_ready(HistoryMode::Applications));
+        history.query.application_ids.clear();
+        assert!(history.series_ready(HistoryMode::Applications));
+    }
+
+    #[test]
     fn comparison_picker_stays_available_during_consecutive_selections() {
         let mut intent = QueryIntent {
             seconds: 900,
@@ -1428,7 +927,7 @@ mod tests {
         }
     }
     #[test]
-    fn changed_selection_discards_cached_data_and_rejects_old_results() {
+    fn changed_window_or_mode_discards_cached_data_and_rejects_old_results() {
         let initial = QueryIntent {
             seconds: 900,
             end: None,
@@ -1446,10 +945,6 @@ mod tests {
             },
             QueryIntent {
                 mode: HistoryMode::Compare,
-                ..initial.clone()
-            },
-            QueryIntent {
-                ids: vec![7],
                 ..initial.clone()
             },
         ] {

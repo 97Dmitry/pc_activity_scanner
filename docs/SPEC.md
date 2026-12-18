@@ -2,13 +2,24 @@
 
 ## Desktop redesign — acceptance
 
-- Compare keeps the searchable checkbox list above the chart, at a stable
-  position through selection and series loading for the same period. Allow
-  four simultaneous selections, disable only unchecked boxes at the limit,
-  and enable replacements immediately after deselection. Update the chart
-  automatically; never export a previous selection as the new one.
+- [History](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=8-368)
+  and [Compare](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=8-428)
+  open full-width tables at 960×600 and 1440×900. Keep search (Ctrl+F),
+  sorting and selection controls outside the scrolling rows. History opens
+  computer or application charts on a separate page. Compare pins removable
+  selections even across filters, disables only unchecked boxes at four,
+  and opens a shared chart on explicit comparison of 2–4 applications.
+  Back restores filter, order, scroll and selection. Respect metric-specific
+  coverage, gaps, zoom and details. Never export a stale selection.
+- [Settings](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=8-248)
+  groups common controls by purpose with a short explanation next to each.
+  Open recording and notifications on separate pages with a return action;
+  hide inactive alert configuration, summarize conditions in human terms and
+  edit one condition at a time with explicit save/cancel. Preserve existing
+  configuration, diagnostic access and deletion confirmation.
 
-- Match the [six desktop frames](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC)
+- Use the [desktop frames](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC)
+  for the navigation, visual style, Overview, Processes and Sensors
   at 1440×900. At 960×600 keep all destinations reachable via a compact rail,
   with scrolling for wide tables and long content.
 - Overview shows live CPU, GPU, memory and network cards, one minute of CPU
