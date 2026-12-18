@@ -1,22 +1,88 @@
 //! Pure presentation helpers; no sampling, persistence or subprocess control.
+pub mod dashboard;
 pub mod history;
 pub mod table;
 pub mod temperatures;
-use crate::model::{Snapshot, format_bytes, format_rate};
+use crate::model::{Snapshot, format_bytes};
 use eframe::egui;
-use std::collections::VecDeque;
-use std::time::Instant;
+use egui::Color32;
 
-pub const ACCENT: egui::Color32 = egui::Color32::from_rgb(92, 200, 238);
-pub const MUTED: egui::Color32 = egui::Color32::from_rgb(190, 203, 220);
-pub const RAM: egui::Color32 = egui::Color32::from_rgb(236, 181, 97);
+pub const ACCENT: Color32 = Color32::from_rgb(91, 227, 189);
+pub const MUTED: Color32 = Color32::from_rgb(154, 170, 188);
+pub const RAM: Color32 = Color32::from_rgb(244, 188, 115);
+pub const TEXT: Color32 = Color32::from_rgb(241, 245, 251);
+pub const PANEL: Color32 = Color32::from_rgb(20, 26, 35);
+pub const LINE: Color32 = Color32::from_rgb(37, 46, 58);
+pub const COLORS: [Color32; 4] = [
+    ACCENT,
+    Color32::from_rgb(121, 174, 255),
+    Color32::from_rgb(182, 161, 255),
+    RAM,
+];
+
+pub fn card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(PANEL)
+        .corner_radius(14)
+        .inner_margin(egui::Margin::symmetric(22, 16))
+}
+
+pub fn choice(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
+    let button = egui::Button::new(egui::RichText::new(label).color(if active {
+        Color32::from_rgb(9, 36, 29)
+    } else {
+        TEXT
+    }))
+    .min_size(egui::vec2(98., 34.));
+    ui.add(if active { button.fill(ACCENT) } else { button })
+}
+
+pub fn switch(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
+    let (r, mut response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 42.), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
+    });
+    let p = ui.painter();
+    p.text(
+        r.left_center(),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(16.),
+        TEXT,
+    );
+    let center = r.right_center() - egui::vec2(23., 0.);
+    p.rect_filled(
+        egui::Rect::from_center_size(center, egui::vec2(46., 26.)),
+        13,
+        if *value {
+            ACCENT
+        } else {
+            Color32::from_rgb(66, 81, 103)
+        },
+    );
+    p.circle_filled(
+        center + egui::vec2(if *value { 10. } else { -10. }, 0.),
+        10.,
+        if *value { PANEL } else { TEXT },
+    );
+    if response.has_focus() {
+        p.rect_stroke(r, 6, (1., ACCENT), egui::StrokeKind::Inside);
+    }
+    response
+}
 
 pub fn configure(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = egui::Color32::from_rgb(24, 32, 43);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(17, 24, 34);
+    visuals.panel_fill = Color32::from_rgb(12, 16, 22);
+    visuals.window_fill = PANEL;
+    visuals.extreme_bg_color = Color32::from_rgb(30, 39, 51);
     // Keep labels readable in every widget state, including secondary text.
-    let text = egui::Color32::from_rgb(235, 241, 249);
+    let text = TEXT;
     visuals.weak_text_color = Some(MUTED);
     visuals.widgets.noninteractive.fg_stroke.color = text;
     visuals.widgets.inactive.fg_stroke.color = text;
@@ -24,7 +90,7 @@ pub fn configure(ctx: &egui::Context) {
     visuals.widgets.active.fg_stroke.color = egui::Color32::WHITE;
     visuals.widgets.open.fg_stroke.color = egui::Color32::WHITE;
     visuals.faint_bg_color = egui::Color32::from_rgb(31, 42, 56);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(35, 77, 101);
+    visuals.selection.bg_fill = Color32::from_rgb(23, 51, 47);
     visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
@@ -44,50 +110,20 @@ pub fn configure(ctx: &egui::Context) {
         style
             .text_styles
             .insert(egui::TextStyle::Monospace, egui::FontId::monospace(14.0));
-        style.visuals.widgets.noninteractive.bg_stroke =
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(72, 91, 114));
-        style.visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 48, 64);
+        style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, LINE);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 39, 51);
+        style.visuals.widgets.inactive.weak_bg_fill = style.visuals.widgets.inactive.bg_fill;
         style.visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(46, 66, 88);
         style.visuals.widgets.active.bg_fill = egui::Color32::from_rgb(42, 80, 105);
-        style.visuals.widgets.inactive.bg_stroke =
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(83, 104, 130));
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+        style.spacing.button_padding = egui::vec2(12.0, 7.0);
+        style.visuals.widgets.inactive.corner_radius = 8.into();
+        style.visuals.widgets.hovered.corner_radius = 8.into();
     });
 }
 
 pub fn live_summary(ui: &mut egui::Ui, snap: &Snapshot) {
-    let total = snap.process_rows.len();
     let ready = snap.updated_at.is_some();
-    ui.columns(4, |cols| {
-        summary_card(
-            &mut cols[0],
-            "CPU",
-            &format_pct(ready.then_some(snap.cpu_pct)),
-            &format!("{total} процессов"),
-            ACCENT,
-        );
-        summary_card(
-            &mut cols[1],
-            "Оперативная память",
-            &format_optional_bytes(ready.then_some(snap.ram_used)),
-            &format!("из {}", format_bytes(snap.ram_total)),
-            RAM,
-        );
-        summary_card(
-            &mut cols[2],
-            "Получение",
-            &format_rate(ready.then_some(snap.down_bps)),
-            &format!("{} сетевых интерфейсов", snap.interface_count),
-            history::NETWORK,
-        );
-        summary_card(
-            &mut cols[3],
-            "Отправка",
-            &format_rate(ready.then_some(snap.up_bps)),
-            "Общий трафик интерфейсов",
-            history::NETWORK,
-        );
-    });
     egui::CollapsingHeader::new(format!("Логические CPU ({})", snap.logical_cpu_count))
         .show(ui, |ui| {
             let mean = crate::model::logical_cpu_average(&snap.logical_cpus);
@@ -127,79 +163,6 @@ pub fn live_summary(ui: &mut egui::Ui, snap: &Snapshot) {
             });
             ui.small("I/O процесса и активность накопителя — разные источники. Связь PID → диск не выводится предположительно.");
         });
-}
-
-pub fn summary(ui: &mut egui::Ui, snap: &Snapshot, history: &VecDeque<(Instant, f32, f32)>) {
-    live_summary(ui, snap);
-    ui.add_space(6.0);
-    egui::CollapsingHeader::new("История CPU и памяти")
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.colored_label(ACCENT, "CPU");
-                ui.colored_label(RAM, "RAM");
-                if let (Some(first), Some(last)) = (history.front(), history.back()) {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "за {} с",
-                            last.0.duration_since(first.0).as_secs()
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                }
-            });
-            draw_history(ui, history);
-        });
-    ui.add_space(8.0);
-}
-
-fn summary_card(ui: &mut egui::Ui, label: &str, value: &str, note: &str, color: egui::Color32) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_min_height(52.0);
-        ui.set_min_width(ui.available_width());
-        ui.label(egui::RichText::new(label).color(MUTED).small());
-        ui.label(egui::RichText::new(value).strong().size(20.0).color(color));
-        ui.label(egui::RichText::new(note).color(MUTED).small());
-    });
-}
-
-fn draw_history(ui: &mut egui::Ui, history: &VecDeque<(Instant, f32, f32)>) {
-    let width = ui.available_width().max(100.0);
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 56.0), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(23, 29, 40));
-    for level in [0.25_f32, 0.5, 0.75] {
-        let y = rect.bottom() - rect.height() * level;
-        painter.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            egui::Stroke::new(0.5, egui::Color32::from_gray(58)),
-        );
-    }
-    if history.len() < 2 {
-        return;
-    }
-    let start = history.front().unwrap().0;
-    let span = history
-        .back()
-        .unwrap()
-        .0
-        .duration_since(start)
-        .as_secs_f32()
-        .max(0.001);
-    for (component, color) in [(1_usize, ACCENT), (2_usize, RAM)] {
-        let points = history
-            .iter()
-            .map(|(at, cpu, ram)| {
-                let value = if component == 1 { *cpu } else { *ram };
-                egui::pos2(
-                    rect.left() + at.duration_since(start).as_secs_f32() / span * rect.width(),
-                    rect.bottom() - (value.clamp(0.0, 100.0) / 100.0) * rect.height(),
-                )
-            })
-            .collect::<Vec<_>>();
-        painter.add(egui::Shape::line(points, egui::Stroke::new(1.8, color)));
-    }
 }
 
 fn format_pct(percent: Option<f32>) -> String {

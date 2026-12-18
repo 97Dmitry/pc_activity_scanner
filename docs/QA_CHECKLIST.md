@@ -3,6 +3,12 @@
 This project is not declared production-ready until the following pass on actual machines and the results are recorded in a release issue.
 
 ## Build / startup
+- [ ] Compare all six screens against the Figma reference at 1440×900 and
+  resize to 960×600. Check icon rail tooltips, scrolling, pause/resume,
+  events, quit, process filters, CSV and settings toggles.
+- [ ] With no GPU data, check for a dash and no synthetic line. Pause and
+  resume: verify the minute graph does not connect across the gap.
+- [ ] Request a week with one day retained; verify dates and partial coverage.
 - [ ] Windows 11 x64 clean user profile, no development tools: packaged `.exe` launches normally, icon visible.
 - [ ] Kubuntu (Plasma + Wayland) on a non-root account: Linux binary launches, renders Cyrillic font, loads processes.
 - [ ] No crash on an empty/default config, invalid JSON settings or unavailable network backend.
@@ -45,7 +51,7 @@ This project is not declared production-ready until the following pass on actual
 - [ ] At 960×600 and larger, 14px axes/ticks remain readable; drag either direction to zoom (min60s), verify ranking/CSV share the range, then reset to15 minutes.
 - [ ] A fresh profile shows live resources and an honest empty history; points appear as recording proceeds.
 - [ ] Record for over a minute, exit normally, restart and verify stored points/applications remain.
-- [ ] 5/15/30-minute and 1/6/12/24-hour ranges and Earlier/Later/Now select the displayed window; exited apps remain inspectable.
+- [ ] 5/15/30-minute, 1/6/12/24-hour and weekly ranges and Earlier/Later/Now select the displayed window; exited apps remain inspectable.
 - [ ] Ranking identifies executables with equal names/different paths, and distinguishes CPU contribution from observed-time CPU average.
 - [ ] Select an app, inspect CPU/RAM/GPU/network plots, compare up to four apps, change metrics and search.
 - [ ] Hover reports actual bucket times/values; CPU/GPU axis stays 0–100; offline, unknown and partial intervals are not bridged.

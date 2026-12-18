@@ -1,13 +1,13 @@
 # PC Activity Scanner
 
-> Версия 0.7.1: вкладка «Датчики» с раскрываемыми группами и графиками.
+> Версия 0.8.0: новый интерфейс, обзор нагрузки за минуту и история за неделю.
 > Источники и границы предыдущей проверки метрик —
 > в [отчёте](docs/RESOURCE_VERIFICATION.md).
 
 Локальный монитор процессов на Rust/egui для Windows и Linux. Показывает нагрузку
 CPU, память и общий сетевой трафик; доступные GPU-метрики Linux DRM/NVIDIA и Windows PDH
 и трафик по приложениям через NetHogs (Linux) / ETW (Windows). Сохраняет историю ресурсов приложений
-и позволяет сравнивать их за 1/6/12/24 часа. Данные остаются на компьютере.
+и позволяет сравнивать их за периоды от 5 минут до недели. Данные остаются на компьютере.
 
 [Скачать сборку](https://github.com/97Dmitry/pc_activity_scanner/releases/latest) ·
 [Архитектура](docs/ARCHITECTURE.md) · [Спецификация](docs/SPEC.md) ·
@@ -26,8 +26,8 @@ CPU, память и общий сетевой трафик; доступные 
 
 | Система | Файл |
 |---|---|
-| Windows 11 x64 | `pc_activity_scanner-v0.7.1-windows-x86_64.exe` |
-| Linux x86_64 | `pc_activity_scanner-v0.7.1-linux-x86_64` |
+| Windows 11 x64 | `pc_activity_scanner-v0.8.0-windows-x86_64.exe` |
+| Linux x86_64 | `pc_activity_scanner-v0.8.0-linux-x86_64` |
 | Контрольные суммы | `SHA256SUMS.txt` |
 
 Rust для запуска не требуется. Windows-сборка запускается двойным кликом.
@@ -37,19 +37,19 @@ Ubuntu/Kubuntu:
 ```bash
 sudo apt update
 sudo apt install libx11-6 libxcb-render0 libxcb-shape0 libxcb-xfixes0 libxkbcommon0 libwayland-client0 libgl1 libegl1 libxcursor1 libxi6 libxrandr2 libxkbcommon-x11-0
-chmod +x pc_activity_scanner-v0.7.1-linux-x86_64
-./pc_activity_scanner-v0.7.1-linux-x86_64
+chmod +x pc_activity_scanner-v0.8.0-linux-x86_64
+./pc_activity_scanner-v0.8.0-linux-x86_64
 ```
 
 Также доступны комплекты с программой, README и лицензией:
-`pc-activity-scanner-v0.7.1-windows-x86_64.zip` и
-`pc-activity-scanner-v0.7.1-linux-x86_64.tar.gz`.
+`pc-activity-scanner-v0.8.0-windows-x86_64.zip` и
+`pc-activity-scanner-v0.8.0-linux-x86_64.tar.gz`.
 **Source code** внизу списка — исходники, а не готовые программы.
 
-Релизы выходят по версиям (`v0.7.1`, `v0.7.0`, …), после успешных проверок и
+Релизы выходят по версиям (`v0.8.0`, `v0.7.1`, …), после успешных проверок и
 сборок обеих ОС. Обычный push в `main` запускает CI без публикации snapshot.
 Бинарники не подписаны; известные ограничения и объём проверок указаны в
-[описании релиза](docs/releases/v0.7.1.md). Порядок публикации —
+[описании релиза](docs/releases/v0.8.0.md). Порядок публикации —
 [RELEASING.md](docs/RELEASING.md).
 
 ## Windows: сеть и автозапуск
@@ -69,11 +69,12 @@ chmod +x pc_activity_scanner-v0.7.1-linux-x86_64
 
 ## История и анализ
 
-- **Обзор** объединяет текущие ресурсы и сохранённую историю.
-- **История** показывает рейтинг приложений за выбранный период, средние и
+- **Обзор** показывает CPU, GPU, память и сеть, график за последнюю минуту
+  и четыре процесса с наибольшей загрузкой CPU. Кнопка статуса приостанавливает и возобновляет сбор.
+- **История** показывает графики ресурсов и рейтинг приложений за выбранный период, средние и
   пиковые значения, время наблюдения и подробные графики приложения.
 - **Сравнение** накладывает графики до четырёх приложений на общую шкалу.
-- Периоды: 5/15/30 минут и 1/6/12/24 часа; можно перейти к предыдущему периоду и вернуться
+- Периоды: 5/15/30 минут, 1/6/12/24 часа и неделя; можно перейти к предыдущему периоду и вернуться
   к текущему. В графиках есть оси времени и значения при наведении.
 - История хранится между запусками в локальной SQLite-базе. По умолчанию —
   24 часа, в настройках — 1/3/7 дней, отключение записи и подтверждённая очистка.
@@ -157,7 +158,7 @@ root и быть защищены от записи другими пользо�
 
 ```bash
 sudo apt install nethogs policykit-1
-sudo install -D -o root -g root -m 0755 pc_activity_scanner-v0.7.1-linux-x86_64 /usr/local/bin/pc-activity-scanner
+sudo install -D -o root -g root -m 0755 pc_activity_scanner-v0.8.0-linux-x86_64 /usr/local/bin/pc-activity-scanner
 pc-activity-scanner
 ```
 
