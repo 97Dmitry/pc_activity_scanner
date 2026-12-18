@@ -104,6 +104,10 @@ The UI never executes these OS queries. Remote UDP endpoints appear only when
 the source exposes them. No per-connection byte counters, DNS or payload capture.
 
 Logical CPU usage comes from the same background sysinfo refresh as host CPU.
+If system or network initialization fails, report the error and retry off the
+GUI thread without recording empty samples. Linux boot-time lookup failures
+must not substitute epoch zero for process identity. Keep loopback excluded
+even when interface names are supplied as native OS strings.
 Each logical processor is 0..100%; their mean is shown alongside host CPU, with
 possible rounding/sampling differences. Process CPU remains normalized across
 all host logical processors. The grid virtualizes rows and caps snapshots at
