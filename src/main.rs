@@ -5,6 +5,7 @@ mod app;
 #[cfg(any(target_os = "windows", test))]
 mod autostart;
 mod collector;
+#[cfg(any(target_os = "linux", test))]
 mod command;
 mod connections;
 mod desktop_notifications;

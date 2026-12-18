@@ -365,7 +365,7 @@ impl ActivityApp {
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.screen, Screen::Overview, "Обзор");
             ui.selectable_value(&mut self.screen, Screen::Processes, "Процессы");
-            ui.selectable_value(&mut self.screen, Screen::Temperatures, "Температуры");
+            ui.selectable_value(&mut self.screen, Screen::Temperatures, "Датчики");
             ui.selectable_value(&mut self.screen, Screen::History, "История");
             ui.selectable_value(&mut self.screen, Screen::Compare, "Сравнение");
             ui.selectable_value(&mut self.screen, Screen::Settings, "Настройки");
@@ -706,20 +706,15 @@ impl ActivityApp {
                         egui::ComboBox::from_id_salt("metric").selected_text(rule.metric.label()).show_ui(ui, |ui| {
                             for metric in AlertMetric::ALL { ui.selectable_value(&mut rule.metric, metric, metric.label()); }
                         });
-                        if old_metric != rule.metric { rule.threshold = match rule.metric {
-                            AlertMetric::SystemCpu | AlertMetric::ProcessCpu | AlertMetric::Gpu => 90.0,
-                            AlertMetric::ResidentGrowth => 256.0*1024.0*1024.0,
-                            AlertMetric::IoRead | AlertMetric::IoWrite => 10.0*1024.0*1024.0,
-                            _ => 2.0*1024.0*1024.0*1024.0,
-                        }; }
+                        if old_metric != rule.metric { rule.threshold = rule.metric.default_threshold(); }
                         if ui.small_button("Удалить").clicked() { remove = Some(index); }
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Порог");
                         let percent = rule.metric.unit() == "%";
-                        let scale = if percent { 1.0 } else { 1024.0*1024.0 };
+                        let scale = if percent || rule.metric.group().is_some() { 1.0 } else { 1024.0*1024.0 };
                         let mut shown = rule.threshold/scale;
-                        let suffix = match rule.metric.unit() { "%" => " %", "bytes/s" => " МиБ/с", _ => " МиБ" };
+                        let suffix = match rule.metric.unit() { "°C"=>" °C", "%" => " %", "bytes/s" => " МиБ/с", _ => " МиБ" };
                         if ui.add(egui::DragValue::new(&mut shown).range(0.1..=if percent {100.0} else {1_000_000_000.0}).suffix(suffix).speed(if percent {0.5} else {1.0})).changed() { rule.threshold = shown*scale; }
                         ui.label("Длительность"); ui.add(egui::DragValue::new(&mut rule.duration_secs).range(1..=3600).suffix(" с"));
                         ui.label("Повтор не чаще"); ui.add(egui::DragValue::new(&mut rule.cooldown_secs).range(1..=86400).suffix(" с"));
@@ -1221,7 +1216,7 @@ impl eframe::App for ActivityApp {
                     .show(ui, &self.history_service, HistoryMode::Compare)
             }
             Screen::Processes => self.process_screen(ui, &snap),
-            Screen::Temperatures => ui::temperatures::show(ui, &snap.thermal),
+            Screen::Temperatures => ui::temperatures::show(ui, &snap, &self.settings.alerts),
             Screen::Settings => {
                 egui::ScrollArea::vertical().show(ui, |ui| self.settings_screen(ui));
             }

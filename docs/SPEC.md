@@ -116,28 +116,43 @@ are unknown. Per-core persistence is intentionally omitted to keep storage bound
 the existing bounded host CPU chart remains available.
 
 Thermal sampling runs on a separate five-second worker with at most 256 rows.
-The «Температуры» tab groups identified sensors by component, keeps unknown
+The «Датчики» tab groups identified sensors by component, keeps unknown
 sensors separate and distinguishes temperatures from transition counters.
 Linux uses named hwmon/thermal sensors and deduplicated Intel thermal transition
 counters, when exported. Windows uses labelled PDH ACPI-zone Kelvin values and
 existing NVIDIA temperature/explicit thermal flags. ACPI zones are not called
 CPU temperature. NVIDIA generic hardware slowdown is not thermal evidence.
 Unavailable/unsupported values stay unknown; stale snapshots are hidden after
-12 seconds. No automatic driver/tool installation or elevation. Driver CLI calls
-have three-second deadlines and 256-KiB output limits; GUI never waits for them.
+12 seconds. No automatic driver/tool installation or elevation. Sensors use
+only OS and installed driver APIs, without CLI, server or companion software.
 
-Acceptance criteria for «Температуры» (0.7.0):
+Acceptance criteria for «Датчики» (0.7.1):
 
 - The tab is reachable at 960×600. A long list scrolls; hovering a sensor
   reveals its full name, identifier and source. Overview does not duplicate it.
-- Group by known source/driver, never by free-form sensor label. Show only
-  populated groups: CPU, GPU, storage, RAM, board, other sensors, zones and
-  CPU transitions. ACPI stays in zones even when the label mentions CPU.
+- Pin four independently expandable summaries (CPU, GPU, RAM, drives) above
+  scrolling details, even before discovery or when missing. Use the hottest
+  available temperature per group, explicitly labelled as such. Keep other
+  groups conditional. Classify by source/driver or hardware identifier, never
+  free-form label. ACPI stays in zones even when the label mentions CPU.
+- Expanded readings include device identity, units, current, minimum, mean,
+  maximum and a trend for the last 60 consecutive sensor samples. Reset on
+  missing readings, identity/unit changes or gaps >12 s. No per-repaint samples.
+- Accept Linux hwmon fan, voltage, frequency and power channels with native
+  scales and NVMe/drivetemp readings. Windows queries storage temperature
+  descriptors, processor frequency and WDDM adapter data. AMD ADL PMLog
+  exposes explicitly supported GPU, hotspot, VRAM and APU channels only.
+  NVIDIA uses NVML
+  from the installed driver. No third-party monitor or privileged helpers.
+  Supplement temperatures with current collector CPU, RAM and disk metrics.
+- Configurable CPU/GPU/RAM/storage temperature rules and highlight use the
+  group maximum in °C. Repeated collector ticks on one sensor sample cannot
+  satisfy dwell. Missing/stale observations break continuity.
 - Show °C to one decimal, missing values as «—», and distinguish waiting for
   the first sample from a fresh sample with no temperatures. Preserve actual
   zero counts. Events are interval counts, never °C or active throttle flags.
 - A sample aged exactly 12 s remains visible. Any greater age, including during
-  pause, hides all values until a fresh snapshot arrives.
+  pause, hides all sensor values until a fresh snapshot arrives.
 
 
 Notification rules are explicitly enabled in settings; desktop delivery is a

@@ -4,6 +4,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const MAX_READINGS: usize = 256;
+#[cfg(target_os = "windows")]
+mod adl;
+mod nvml;
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThermalGroup {
@@ -20,6 +25,9 @@ pub enum ThermalGroup {
 
 #[derive(Clone, Debug, Default)]
 pub struct ThermalReading {
+    pub gpu_load: bool,
+    pub extra: Option<(f64, &'static str)>,
+    pub trend: Arc<[f64]>,
     pub group: ThermalGroup,
     pub id: String,
     pub label: String,
@@ -27,6 +35,58 @@ pub struct ThermalReading {
     pub throttled: Option<bool>,
     pub thermal_events: Option<u64>,
     pub source: String,
+}
+impl ThermalReading {
+    pub fn measurement(&self) -> (Option<f64>, &'static str) {
+        if let Some((v, u)) = self.extra {
+            (Some(v), u)
+        } else if self.group == ThermalGroup::Events {
+            (self.thermal_events.map(|v| v as f64), "раз")
+        } else {
+            (self.celsius, "°C")
+        }
+    }
+}
+impl ThermalSnapshot {
+    pub fn fresh(&self, now: Instant) -> bool {
+        self.updated_at
+            .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(12))
+    }
+    pub fn hottest(&self, group: ThermalGroup, now: Instant) -> Option<f64> {
+        if !self.fresh(now) {
+            return None;
+        }
+        self.readings
+            .iter()
+            .filter(|r| r.group == group)
+            .filter_map(|r| r.celsius)
+            .reduce(f64::max)
+    }
+    fn extend_trends(&mut self, previous: &Self) {
+        if !previous.fresh(self.updated_at.unwrap_or_else(Instant::now)) {
+            return;
+        }
+        let old: std::collections::HashMap<_, _> = previous
+            .readings
+            .iter()
+            .map(|r| (r.id.as_str(), r))
+            .collect();
+        for row in &mut self.readings {
+            let Some(last) = old.get(row.id.as_str()) else {
+                continue;
+            };
+            if row.label != last.label
+                || row.group != last.group
+                || row.measurement().1 != last.measurement().1
+                || row.trend.is_empty()
+            {
+                continue;
+            }
+            let mut values = last.trend[last.trend.len().saturating_sub(59)..].to_vec();
+            values.push(row.trend[0]);
+            row.trend = values.into();
+        }
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct ThermalSnapshot {
@@ -45,7 +105,8 @@ impl ThermalSampler {
             let mut source = Source::default();
             while !stop.load(Ordering::Relaxed) {
                 let next = Instant::now() + Duration::from_secs(5);
-                let snapshot = source.sample(&stop);
+                let mut snapshot = source.sample();
+                snapshot.extend_trends(&output.read().unwrap_or_else(|e| e.into_inner()));
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
@@ -74,136 +135,64 @@ fn celsius(value: f64) -> Option<f64> {
 fn kelvin(value: f64) -> Option<f64> {
     celsius(value - 273.15)
 }
-fn nvidia_rows(text: &str, flags: bool) -> Result<Vec<ThermalReading>, String> {
-    let mut reader = csv::ReaderBuilder::new()
-        .has_headers(false)
-        .trim(csv::Trim::All)
-        .from_reader(text.as_bytes());
-    let mut rows = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for record in reader.records().take(MAX_READINGS + 1) {
-        let record = record.map_err(|_| "Invalid NVIDIA sensor CSV")?;
-        if record.len() != if flags { 5 } else { 3 } {
-            return Err("Unexpected NVIDIA sensor columns".into());
-        }
-        let uuid = &record[0];
-        if uuid.len() > 128
-            || !uuid.starts_with("GPU-")
-            || !uuid
-                .bytes()
-                .all(|value| value.is_ascii_alphanumeric() || value == b'-')
-        {
-            return Err("NVIDIA sensor UUID unavailable".into());
-        }
-        if !seen.insert(uuid.to_owned()) {
-            continue;
-        }
-        if rows.len() == MAX_READINGS {
-            break;
-        }
-        let flag = |text: &str| match text.to_ascii_lowercase().as_str() {
-            "active" => Some(true),
-            "not active" => Some(false),
-            _ => None,
-        };
-        let throttled = if flags {
-            match (flag(&record[3]), flag(&record[4])) {
-                (Some(true), _) | (_, Some(true)) => Some(true),
-                (Some(false), Some(false)) => Some(false),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        rows.push(ThermalReading {
-            group: ThermalGroup::Gpu,
-            id: format!("nvidia:{uuid}"),
-            label: format!("GPU {}", record[1].chars().take(256).collect::<String>()),
-            celsius: record[2].parse::<f64>().ok().and_then(celsius),
-            throttled,
-            thermal_events: None,
-            source: if flags {
-                "NVIDIA temperature.gpu + explicit SW/HW thermal slowdown"
-            } else {
-                "NVIDIA temperature.gpu; thermal flags unavailable"
-            }
-            .into(),
-        });
-    }
-    Ok(rows)
-}
 #[derive(Default)]
 struct Batch {
     readings: Vec<ThermalReading>,
     notes: Vec<String>,
 }
 #[derive(Default)]
-struct NvidiaSource;
-impl NvidiaSource {
-    fn program() -> Option<std::path::PathBuf> {
-        #[cfg(target_os = "linux")]
-        let candidates = [
-            std::path::PathBuf::from("/usr/bin/nvidia-smi"),
-            std::path::PathBuf::from("/usr/lib/wsl/lib/nvidia-smi"),
-        ];
-        #[cfg(target_os = "windows")]
-        let candidates = [std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-            .join("System32")
-            .join("nvidia-smi.exe")];
-        candidates.into_iter().find(|path| path.is_file())
-    }
-    fn sample(&self, stop: &AtomicBool) -> Batch {
-        let Some(program) = Self::program() else {
-            return Batch {notes:vec!["NVIDIA: штатный источник не установлен; этот источник не поддерживает GPU других производителей".into()],..Default::default()};
-        };
-        const FULL: &str = "--query-gpu=uuid,name,temperature.gpu,clocks_event_reasons.sw_thermal_slowdown,clocks_event_reasons.hw_thermal_slowdown";
-        const TEMP: &str = "--query-gpu=uuid,name,temperature.gpu";
-        let query = |flags| {
-            crate::command::run(
-                program.as_os_str(),
-                &[
-                    if flags { FULL } else { TEMP },
-                    "--format=csv,noheader,nounits",
-                ],
-                stop,
-                Duration::from_secs(3),
-            )
-            .and_then(|text| nvidia_rows(&text, flags))
-        };
-        match query(true) {
-            Ok(readings) => Batch {readings,notes:Vec::new()},
-            Err(error) if !stop.load(Ordering::Relaxed) => match query(false) {
-                Ok(readings) => Batch {readings,notes:vec!["NVIDIA: thermal flags недоступны; источник предоставляет только температуру".into()]},
-                Err(fallback) => Batch {notes:vec![format!("NVIDIA источник недоступен: {error}; {fallback}")],..Default::default()},
-            },
-            Err(error) => Batch {notes:vec![format!("NVIDIA источник недоступен: {error}")],..Default::default()},
-        }
-    }
-}
-#[derive(Default)]
 struct Source {
     platform: platform::Platform,
-    nvidia: NvidiaSource,
+    nvidia: Option<nvml::Driver>,
+    #[cfg(target_os = "windows")]
+    amd: Option<adl::Driver>,
 }
 impl Source {
-    fn sample(&mut self, stop: &AtomicBool) -> ThermalSnapshot {
+    fn sample(&mut self) -> ThermalSnapshot {
+        let started = Instant::now();
         let mut result = self.platform.sample();
-        let mut nvidia = self.nvidia.sample(stop);
-        result.readings.append(&mut nvidia.readings);
-        result.notes.append(&mut nvidia.notes);
+        #[cfg(target_os = "windows")]
+        windows::sample(&mut result);
+        #[cfg(target_os = "windows")]
+        {
+            if self.amd.is_none() {
+                self.amd = adl::Driver::open();
+            }
+            if let Some(driver) = &self.amd
+                && driver.sample(&mut result).is_none()
+            {
+                self.amd = None;
+                result.notes.push("AMD ADL: опрос недоступен".into());
+            }
+        }
+        if self.nvidia.is_none() {
+            self.nvidia = nvml::Driver::open();
+        }
+        if let Some(driver) = &self.nvidia
+            && driver.sample(&mut result).is_none()
+        {
+            self.nvidia = None;
+            result.notes.push("NVML: опрос недоступен".into());
+        }
+        result
+            .readings
+            .sort_by_key(|r| r.celsius.is_none() && r.throttled.is_none());
         if result.readings.len() >= MAX_READINGS {
             result
                 .notes
                 .push("Достигнут лимит 256 датчиков; список может быть неполным".into());
         }
         result.readings.truncate(MAX_READINGS);
+        for row in &mut result.readings {
+            if let Some(value) = row.measurement().0 {
+                row.trend = Arc::from([value]);
+            }
+        }
         let measured = result
             .readings
             .iter()
             .filter(|reading| {
-                reading.celsius.is_some()
+                reading.measurement().0.is_some()
                     || reading.throttled.is_some()
                     || reading.thermal_events.is_some()
             })
@@ -230,7 +219,7 @@ impl Source {
         ThermalSnapshot {
             readings: result.readings,
             status,
-            updated_at: Some(Instant::now()),
+            updated_at: Some(started),
         }
     }
 }
@@ -276,6 +265,7 @@ impl EventLedger {
                     throttled: None,
                     thermal_events: events,
                     source: counter.path,
+                    ..Default::default()
                 }
             })
             .collect()
@@ -306,6 +296,7 @@ mod platform {
                     group:ThermalGroup::Zones,
                     id:format!("acpi:{name}"),label:format!("ACPI zone {name}"),celsius:kelvin(value),throttled:None,thermal_events:None,
                     source:"Windows Thermal Zone Information Temperature (Kelvin); это не идентифицированный CPU-датчик".into(),
+                    ..Default::default()
                 }).collect(),notes:vec!["Температура CPU Windows не имеет универсального источника; ACPI-зона не означает CPU. CPU throttling этим источником не определяется".into()]},
                 Err(error)=>{self.query=None;Batch {notes:vec![format!("Windows ACPI/PDH источник недоступен: {error}; универсальный CPU-датчик не предоставляется")],..Default::default()}},
             }
@@ -363,7 +354,7 @@ mod platform {
             "coretemp" | "k10temp" | "k8temp" | "zenpower" => ThermalGroup::Cpu,
             "amdgpu" | "radeon" | "nouveau" | "i915" | "xe" => ThermalGroup::Gpu,
             "nvme" | "drivetemp" => ThermalGroup::Storage,
-            "spd5118" => ThermalGroup::Memory,
+            "spd5118" | "jc42" => ThermalGroup::Memory,
             "asus_ec_sensors" | "asus_wmi_sensors" | "gigabyte_wmi" => ThermalGroup::Board,
             "acpitz" => ThermalGroup::Zones,
             _ => ThermalGroup::Other,
@@ -385,13 +376,22 @@ mod platform {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .and_then(|name| name.strip_suffix("_input"))
-                    .filter(|name| {
-                        name.strip_prefix("temp").is_some_and(|number| {
-                            !number.is_empty() && number.bytes().all(|value| value.is_ascii_digit())
-                        })
-                    })
                 else {
                     continue;
+                };
+                let Some(index) = stem.find(|c: char| c.is_ascii_digit()) else {
+                    continue;
+                };
+                if !stem[index..].bytes().all(|v| v.is_ascii_digit()) {
+                    continue;
+                }
+                let (scale, unit) = match &stem[..index] {
+                    "temp" => (1000., "°C"),
+                    "in" => (1000., "В"),
+                    "fan" => (1., "об/мин"),
+                    "power" => (1e6, "Вт"),
+                    "freq" => (1e6, "МГц"),
+                    _ => continue,
                 };
                 if batch.readings.len() == MAX_READINGS {
                     batch.notes.push("Достигнут лимит hwmon датчиков".into());
@@ -399,6 +399,19 @@ mod platform {
                 }
                 let label =
                     text(device.join(format!("{stem}_label"))).unwrap_or_else(|_| stem.into());
+                if unit != "°C" {
+                    if let Some(raw) = text(&input).ok().and_then(|v| v.parse::<i64>().ok()) {
+                        batch.readings.push(ThermalReading {
+                            group: hwmon_group(&name),
+                            id: format!("hwmon:{}/{stem}", canonical.display()),
+                            label: format!("{name}: {label}"),
+                            extra: Some((raw as f64 / scale, unit)),
+                            source: input.display().to_string(),
+                            ..Default::default()
+                        });
+                    }
+                    continue;
+                }
                 let analog =
                     text(device.join(format!("{stem}_type"))).is_ok_and(|value| value == "4");
                 let value = if analog {
@@ -423,6 +436,7 @@ mod platform {
                     throttled: None,
                     thermal_events: None,
                     source: input.display().to_string(),
+                    ..Default::default()
                 });
             }
         }
@@ -465,6 +479,7 @@ mod platform {
                 throttled: None,
                 thermal_events: None,
                 source: zone.join("temp").display().to_string(),
+                ..Default::default()
             });
         }
     }
@@ -484,7 +499,23 @@ mod platform {
         cpus.sort_by_key(|(cpu, _)| *cpu);
         let mut seen = std::collections::HashSet::new();
         let mut result = Vec::new();
-        for (_, cpu) in cpus {
+        for (number, cpu) in cpus {
+            let path = cpu.join("cpufreq/scaling_cur_freq");
+            if batch.readings.len() < MAX_READINGS
+                && let Some(khz) = text(&path)
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| *v > 0)
+            {
+                batch.readings.push(ThermalReading {
+                    group: ThermalGroup::Cpu,
+                    id: format!("cpufreq:{number}"),
+                    label: format!("CPU {number} · Частота cpufreq"),
+                    extra: Some((khz as f64 / 1000., "МГц")),
+                    source: path.display().to_string(),
+                    ..Default::default()
+                });
+            }
             let Some(package) = text(cpu.join("topology/physical_package_id"))
                 .ok()
                 .and_then(|value| value.parse::<u32>().ok())
@@ -572,6 +603,32 @@ mod platform {
         fn write(path: &Path, value: &str) {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, value).unwrap();
+        }
+        #[test]
+        fn hwmon_scales_nonthermal_channels_without_treating_them_as_heat() {
+            let root = tempfile::tempdir().unwrap();
+            let chip = root.path().join("hwmon1");
+            write(&chip.join("name"), "amdgpu");
+            for (field, raw) in [
+                ("fan1", "0"),
+                ("in0", "925"),
+                ("power1", "45500000"),
+                ("freq1", "2100000000"),
+            ] {
+                write(&chip.join(format!("{field}_input")), raw);
+            }
+            let mut batch = Batch::default();
+            assert!(hwmon(root.path(), &mut batch).is_empty());
+            assert_eq!(batch.readings.len(), 4);
+            for pair in [(0., "об/мин"), (0.925, "В"), (45.5, "Вт"), (2100., "МГц")] {
+                assert!(batch.readings.iter().any(|r| r.extra == Some(pair)));
+            }
+            assert!(
+                batch
+                    .readings
+                    .iter()
+                    .all(|r| r.group == ThermalGroup::Gpu && r.celsius.is_none())
+            );
         }
         #[test]
         fn hwmon_units_mirrored_zones_and_cpu_topology_are_handled_without_double_counts() {
@@ -738,18 +795,28 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_explicit_flags_are_independent_of_temperature_and_unknowns() {
-        let rows=nvidia_rows("GPU-abc, GPU One, 95, Not Active, Not Active\nGPU-def, GPU Two, N/A, Active, [Not Supported]\nGPU-ghi, GPU Three, 45, Not Active, N/A\n",true).unwrap();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].celsius, Some(95.0));
-        assert_eq!(rows[0].throttled, Some(false));
-        assert_eq!(rows[1].celsius, None);
-        assert_eq!(rows[1].throttled, Some(true));
-        assert_eq!(rows[2].throttled, None);
-        let fallback = nvidia_rows("GPU-abc, GPU One, 55\n", false).unwrap();
-        assert_eq!(fallback[0].celsius, Some(55.0));
-        assert_eq!(fallback[0].throttled, None);
-        assert!(nvidia_rows("unexpected driver output", true).is_err());
+    fn trends_expire_and_keep_only_last_sixty() {
+        let now = Instant::now();
+        let mut previous = ThermalSnapshot::default();
+        for i in 0..65 {
+            let mut current = ThermalSnapshot {
+                updated_at: Some(now + Duration::from_secs(i)),
+                readings: vec![ThermalReading {
+                    trend: Arc::from([i as f64]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            current.extend_trends(&previous);
+            previous = current;
+        }
+        assert_eq!(previous.readings[0].trend.len(), 60);
+        assert_eq!(previous.readings[0].trend[0], 5.);
+        let mut next = previous.clone();
+        next.updated_at = Some(now + Duration::from_secs(77));
+        next.readings[0].trend = Arc::from([77.]);
+        next.extend_trends(&previous);
+        assert_eq!(next.readings[0].trend.len(), 1);
     }
     #[test]
     fn temperature_units_and_invalid_values_do_not_become_zero() {
@@ -759,15 +826,6 @@ mod tests {
         assert_eq!(celsius(f64::NAN), None);
         assert_eq!(celsius(f64::INFINITY), None);
         assert_eq!(celsius(-999.0), None);
-    }
-    #[test]
-    fn nvidia_rows_are_bounded_and_deduplicated_by_uuid() {
-        let duplicate = "GPU-abc, One, 45\nGPU-abc, One, 45\n";
-        assert_eq!(nvidia_rows(duplicate, false).unwrap().len(), 1);
-        let input = (0..300)
-            .map(|index| format!("GPU-{index}, GPU, 40\n"))
-            .collect::<String>();
-        assert_eq!(nvidia_rows(&input, false).unwrap().len(), MAX_READINGS);
     }
     #[cfg(target_os = "linux")]
     #[test]
