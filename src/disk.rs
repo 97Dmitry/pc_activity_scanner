@@ -126,15 +126,16 @@ mod platform {
         Some((read?, write?))
     }
     pub fn read_process(row: &ProcessRow) -> Option<IoReading> {
-        static BOOT_TIME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        let boot_time = *BOOT_TIME.get_or_init(sysinfo::System::boot_time);
         let root = format!("/proc/{}", row.pid);
         let lifetime = stat_start(&fs::read_to_string(format!("{root}/stat")).ok()?)?;
         if row.lifetime.is_some_and(|token| token != lifetime) {
             return None;
         }
         if row.lifetime.is_none()
-            && boot_time.checked_add(lifetime / clock_ticks()?)? != row.started_at
+            && crate::process_details::boot_time()
+                .ok()?
+                .checked_add(lifetime / clock_ticks()?)?
+                != row.started_at
         {
             return None;
         }
@@ -284,7 +285,7 @@ mod platform {
         #[test]
         fn native_linux_reads_self_lifetime_and_bounded_real_write() {
             use std::io::Write;
-            let mut system = sysinfo::System::new();
+            let mut system = sysinfo::System::new().unwrap();
             let pid = sysinfo::Pid::from_u32(std::process::id());
             system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
             let process = system.process(pid).unwrap();
@@ -467,7 +468,7 @@ mod platform {
         #[test]
         fn native_windows_process_io_reads_real_file_write_without_elevation() {
             use std::io::Write;
-            let mut system = sysinfo::System::new();
+            let mut system = sysinfo::System::new().unwrap();
             let pid = sysinfo::Pid::from_u32(std::process::id());
             system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
             let row = ProcessRow {

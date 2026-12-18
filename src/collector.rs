@@ -352,6 +352,21 @@ fn run_collector(
     recorder: crate::history::HistoryRecorder,
     mut alerts: AlertRuntime,
 ) {
+    let (mut system, mut networks) = loop {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        match System::new().and_then(|system| Networks::new().map(|net| (system, net))) {
+            Ok(sources) => break sources,
+            Err(error) => {
+                *output.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(Snapshot {
+                    process_status: format!("Ошибка инициализации sysinfo: {error}"),
+                    ..Snapshot::default()
+                });
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+    };
     #[cfg(target_os = "linux")]
     let nvidia_state = {
         let state = Arc::new(RwLock::new(NvidiaState::default()));
@@ -359,7 +374,6 @@ fn run_collector(
         state
     };
     let thermal = crate::thermal::ThermalSampler::start(Arc::clone(&stop));
-    let mut system = System::new();
     let mut disks = crate::disk::DiskSampler::default();
     #[cfg(target_os = "windows")]
     let mut windows_gpu = crate::windows_gpu::WindowsGpuSampler::default();
@@ -371,7 +385,7 @@ fn run_collector(
     system.refresh_cpu_usage();
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh);
     thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
-    let mut networks = Networks::new_with_refreshed_list();
+    networks.refresh(true);
     let mut clock = SamplingClock::new(Instant::now());
     let mut traffic = TrafficLedger::new(cfg!(target_os = "windows"));
     #[cfg(target_os = "linux")]
@@ -500,7 +514,12 @@ fn run_collector(
         let mut tx_bps = 0.0;
         let mut interface_count = 0;
         for (name, data) in &networks {
-            if name == "lo" || name.to_lowercase().contains("loopback") {
+            if name == "lo"
+                || name
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("loopback")
+            {
                 continue;
             }
             rx_bps += data.received() as f64 / timing.network_seconds;
@@ -538,7 +557,7 @@ fn run_collector(
                 .take(4096)
                 .map(|cpu| {
                     (timing.sample_seconds > 0.0 && timing.sample_seconds <= 15.0)
-                        .then_some(cpu.cpu_usage())
+                        .then_some(cpu.usage())
                         .filter(|value| value.is_finite())
                         .map(|value| value.clamp(0.0, 100.0))
                 })
