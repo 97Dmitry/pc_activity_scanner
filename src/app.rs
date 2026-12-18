@@ -74,6 +74,7 @@ pub struct ActivityApp {
     #[cfg(target_os = "windows")]
     startup_apply_requested: bool,
     tray: Option<Tray>,
+    hidden_in_tray: bool,
     tray_error: Option<String>,
     exiting: bool,
     exit_requested_at: Option<Instant>,
@@ -163,6 +164,7 @@ impl ActivityApp {
             confirm_clear_history: false,
             network,
             tray,
+            hidden_in_tray: false,
             tray_error,
             exiting: false,
             exit_requested_at: None,
@@ -223,9 +225,19 @@ impl ActivityApp {
     }
 
     fn handle_tray(&mut self, ctx: &egui::Context) {
+        if self.exiting {
+            return;
+        }
         let Some(tray) = &self.tray else { return };
         match tray.poll() {
-            Some(TrayAction::Show) => {
+            Some(TrayAction::Toggle)
+                if !self.hidden_in_tray
+                    && !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) =>
+            {
+                self.hide_in_tray(ctx);
+            }
+            Some(TrayAction::Show | TrayAction::Toggle) => {
+                self.hidden_in_tray = false;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -233,6 +245,11 @@ impl ActivityApp {
             Some(TrayAction::Quit) => self.quit(ctx),
             None => {}
         }
+    }
+
+    fn hide_in_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_in_tray = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn quit(&mut self, ctx: &egui::Context) {
@@ -258,7 +275,7 @@ impl ActivityApp {
         if ctx.input(|input| input.viewport().close_requested()) {
             if self.settings.close_to_tray && self.tray.is_some() && !self.exiting {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.hide_in_tray(ctx);
             } else {
                 self.quit(ctx);
                 if !self.shutdown_ready() {

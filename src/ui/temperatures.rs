@@ -17,6 +17,17 @@ impl Group {
     }
 }
 
+fn stale(age: std::time::Duration) -> bool {
+    age > std::time::Duration::from_secs(12)
+}
+
+#[test]
+fn hide_immediately_after_freshness_limit() {
+    use std::time::Duration;
+    assert!(!stale(Duration::from_secs(12)));
+    assert!(stale(Duration::from_millis(12_001)));
+}
+
 pub fn show(ui: &mut egui::Ui, snapshot: &ThermalSnapshot) {
     egui::ScrollArea::vertical()
         .id_salt("temperatures")
@@ -27,7 +38,7 @@ pub fn show(ui: &mut egui::Ui, snapshot: &ThermalSnapshot) {
                 return;
             };
             let age = updated.elapsed();
-            if age.as_secs() > 12 {
+            if stale(age) {
                 ui.colored_label(RAM, "Показания устарели. Ожидание нового измерения…");
                 return;
             }
