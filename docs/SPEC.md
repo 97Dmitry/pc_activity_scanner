@@ -2,6 +2,12 @@
 
 ## Desktop redesign — acceptance
 
+- Compare keeps the searchable checkbox list above the chart, at a stable
+  position through selection and series loading for the same period. Allow
+  four simultaneous selections, disable only unchecked boxes at the limit,
+  and enable replacements immediately after deselection. Update the chart
+  automatically; never export a previous selection as the new one.
+
 - Match the [six desktop frames](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC)
   at 1440×900. At 960×600 keep all destinations reachable via a compact rail,
   with scrolling for wide tables and long content.
