@@ -5,8 +5,22 @@ use std::time::{Duration, Instant};
 
 const MAX_READINGS: usize = 256;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThermalGroup {
+    Cpu,
+    Gpu,
+    Storage,
+    Memory,
+    Board,
+    #[default]
+    Other,
+    Zones,
+    Events,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ThermalReading {
+    pub group: ThermalGroup,
     pub id: String,
     pub label: String,
     pub celsius: Option<f64>,
@@ -102,6 +116,7 @@ fn nvidia_rows(text: &str, flags: bool) -> Result<Vec<ThermalReading>, String> {
             None
         };
         rows.push(ThermalReading {
+            group: ThermalGroup::Gpu,
             id: format!("nvidia:{uuid}"),
             label: format!("GPU {}", record[1].chars().take(256).collect::<String>()),
             celsius: record[2].parse::<f64>().ok().and_then(celsius),
@@ -254,6 +269,7 @@ impl EventLedger {
                 self.previous
                     .insert(counter.id.clone(), (counter.path.clone(), counter.value));
                 ThermalReading {
+                    group: ThermalGroup::Events,
                     id: counter.id,
                     label: counter.label,
                     celsius: None,
@@ -287,6 +303,7 @@ mod platform {
             })();
             match value {
                 Ok(values)=>Batch {readings:values.into_iter().take(MAX_READINGS).map(|(name,value)|ThermalReading {
+                    group:ThermalGroup::Zones,
                     id:format!("acpi:{name}"),label:format!("ACPI zone {name}"),celsius:kelvin(value),throttled:None,thermal_events:None,
                     source:"Windows Thermal Zone Information Temperature (Kelvin); это не идентифицированный CPU-датчик".into(),
                 }).collect(),notes:vec!["Температура CPU Windows не имеет универсального источника; ACPI-зона не означает CPU. CPU throttling этим источником не определяется".into()]},
@@ -341,6 +358,17 @@ mod platform {
             }
         }
     }
+    fn hwmon_group(driver: &str) -> ThermalGroup {
+        match driver {
+            "coretemp" | "k10temp" | "k8temp" | "zenpower" => ThermalGroup::Cpu,
+            "amdgpu" | "radeon" | "nouveau" | "i915" | "xe" => ThermalGroup::Gpu,
+            "nvme" | "drivetemp" => ThermalGroup::Storage,
+            "spd5118" => ThermalGroup::Memory,
+            "asus_ec_sensors" | "asus_wmi_sensors" | "gigabyte_wmi" => ThermalGroup::Board,
+            "acpitz" => ThermalGroup::Zones,
+            _ => ThermalGroup::Other,
+        }
+    }
     fn hwmon(root: &Path, batch: &mut Batch) -> Vec<PathBuf> {
         let mut valid_devices = Vec::new();
         for device in entries(root, &mut batch.notes) {
@@ -388,6 +416,7 @@ mod platform {
                     valid_devices.push(canonical.clone());
                 }
                 batch.readings.push(ThermalReading {
+                    group: hwmon_group(&name),
                     id: format!("hwmon:{}/{stem}", canonical.display()),
                     label: format!("{name}: {label}"),
                     celsius: value,
@@ -429,6 +458,7 @@ mod platform {
                 .and_then(|value| value.parse::<i64>().ok())
                 .and_then(|value| celsius(value as f64 / 1000.0));
             batch.readings.push(ThermalReading {
+                group: ThermalGroup::Zones,
                 id: format!("thermal:{}", canonical.display()),
                 label: format!("Thermal zone {name}"),
                 celsius: value,
@@ -587,7 +617,8 @@ mod platform {
                 first
                     .readings
                     .iter()
-                    .any(|row| row.label == "acpitz: Board sensor")
+                    .any(|row| row.label == "acpitz: Board sensor"
+                        && row.group == ThermalGroup::Zones)
             );
             assert!(
                 first

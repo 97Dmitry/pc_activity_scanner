@@ -20,6 +20,7 @@ const MAX_HISTORY: usize = 120;
 enum Screen {
     Overview,
     Processes,
+    Temperatures,
     History,
     Compare,
     Settings,
@@ -344,9 +345,10 @@ impl ActivityApp {
                 );
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.screen, Screen::Overview, "Обзор");
             ui.selectable_value(&mut self.screen, Screen::Processes, "Процессы");
+            ui.selectable_value(&mut self.screen, Screen::Temperatures, "Температуры");
             ui.selectable_value(&mut self.screen, Screen::History, "История");
             ui.selectable_value(&mut self.screen, Screen::Compare, "Сравнение");
             ui.selectable_value(&mut self.screen, Screen::Settings, "Настройки");
@@ -1202,6 +1204,7 @@ impl eframe::App for ActivityApp {
                     .show(ui, &self.history_service, HistoryMode::Compare)
             }
             Screen::Processes => self.process_screen(ui, &snap),
+            Screen::Temperatures => ui::temperatures::show(ui, &snap.thermal),
             Screen::Settings => {
                 egui::ScrollArea::vertical().show(ui, |ui| self.settings_screen(ui));
             }

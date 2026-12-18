@@ -106,6 +106,8 @@ are unknown. Per-core persistence is intentionally omitted to keep storage bound
 the existing bounded host CPU chart remains available.
 
 Thermal sampling runs on a separate five-second worker with at most256 rows.
+The «Температуры» tab groups identified sensors by component, keeps unknown
+sensors separate and distinguishes temperatures from transition counters.
 Linux uses named hwmon/thermal sensors and deduplicated Intel thermal transition
 counters, when exported. Windows uses labelled PDH ACPI-zone Kelvin values and
 existing NVIDIA temperature/explicit thermal flags. ACPI zones are not called

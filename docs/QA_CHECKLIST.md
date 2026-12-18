@@ -154,7 +154,8 @@ This project is not declared production-ready until the following pass on actual
 
 ## Extended resources / stage 7
 
-- [ ] Verify sensor/device label and units; an ACPI zone is never renamed CPU.
+- [ ] On «Температуры», verify component groups, sensor labels and °C units;
+  ACPI zones stay separate from CPU. Pause until readings expire and resume.
   Unavailable/unsupported/analog-with-unknown-unit inputs remain unknown.
 - [ ] Compare NVIDIA temperature with the same native tool. Only explicit
   thermal slowdown flags produce current thermal state; generic power-related
