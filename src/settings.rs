@@ -4,9 +4,31 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChartOptions {
+    pub overlay: bool,
+    pub split: bool,
+    pub extra: Option<usize>,
+    pub nearest: bool,
+    pub volume: bool,
+    pub ceiling: Option<f64>,
+    pub auto_scale: bool,
+    pub unit: u8,
+    pub step: u8,
+    pub smoothing: u8,
+    pub peaks: u8,
+    pub fill: bool,
+    pub hide_legend: bool,
+    pub hide_cursor: bool,
+    pub colors: [Option<[u8; 3]>; 8],
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub start_hidden: bool,
+    pub charts: [ChartOptions; 8],
     pub close_to_tray: bool,
     pub alerts: crate::alerts::AlertConfig,
     pub poll_interval_ms: u64,
@@ -20,6 +42,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            start_hidden: false,
+            charts: Default::default(),
             close_to_tray: true,
             alerts: crate::alerts::AlertConfig::default(),
             poll_interval_ms: 2000,
@@ -66,6 +90,20 @@ impl Settings {
     }
 
     pub fn validated(mut self) -> Self {
+        for (index, c) in self.charts.iter_mut().enumerate() {
+            c.extra = c.extra.filter(|&v| v < 8 && v != index);
+            c.ceiling = c.ceiling.filter(|v| v.is_finite() && *v > 0. && *v <= 1e18);
+            c.unit = c.unit.min(3);
+            c.step = c.step.min(3);
+            c.volume &= matches!(index, 2..=4 | 6..=7);
+            // Traffic (combined, incoming, outgoing) and GPU only record averages.
+            c.peaks = if matches!(index, 2..=5) {
+                0
+            } else {
+                c.peaks.min(2)
+            };
+            c.smoothing = c.smoothing.clamp(1, 10);
+        }
         self.alerts = self.alerts.validated();
         if ![1000, 2000, 5000].contains(&self.poll_interval_ms) {
             self.poll_interval_ms = 2000;
@@ -99,6 +137,31 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn chart_preferences_are_isolated_and_validated_after_loading() {
+        let mut settings = super::Settings::default();
+        settings.charts[1].colors[7] = Some([0, 10, 250]);
+        settings.charts[1].extra = Some(1);
+        settings.charts[2].extra = Some(8);
+        settings.charts[2].step = 255;
+        settings.charts[2].peaks = 1;
+        settings.charts[0].volume = true;
+        settings.charts[2].volume = true;
+        settings.charts[3].ceiling = Some(-1.);
+        let loaded =
+            serde_json::from_str::<super::Settings>(&serde_json::to_string(&settings).unwrap())
+                .unwrap()
+                .validated();
+        assert_eq!(loaded.charts[0].colors[7], None);
+        assert_eq!(loaded.charts[1].colors[7], Some([0, 10, 250]));
+        assert_eq!(loaded.charts[1].extra, None);
+        assert_eq!(loaded.charts[2].extra, None);
+        assert_eq!(loaded.charts[2].step, 3);
+        assert_eq!(loaded.charts[2].peaks, 0);
+        assert!(!loaded.charts[0].volume);
+        assert!(loaded.charts[2].volume);
+        assert_eq!(loaded.charts[3].ceiling, None);
+    }
     use super::*;
 
     #[test]

@@ -117,8 +117,8 @@ impl Driver {
                 let base = ThermalReading {
                     group: ThermalGroup::Gpu,
                     id: format!("nvidia:{uuid}"),
-                    label: format!("{name} #{i}"),
-                    source: "NVIDIA NVML".into(),
+                    label: format!("Температура · NV #{i}"),
+                    source: format!("NVIDIA NVML · {name} #{i}"),
                     ..Default::default()
                 };
                 let throttled = mask(b"nvmlDeviceGetCurrentClocksEventReasons")
@@ -139,7 +139,7 @@ impl Driver {
                 let mut add = |key: &str, v: f64, unit| {
                     out.readings.push(ThermalReading {
                         id: format!("{}:{key}", base.id),
-                        label: format!("{} · {key}", base.label),
+                        label: format!("{key} · NV #{i}"),
                         extra: Some((v, unit)),
                         gpu_load: key == "Загрузка",
                         ..base.clone()

@@ -37,6 +37,9 @@ pub struct ThermalReading {
     pub source: String,
 }
 impl ThermalReading {
+    pub fn per_cpu_frequency(&self) -> bool {
+        self.id.starts_with("cpufreq:") || self.id.starts_with("pdh:frequency:")
+    }
     pub fn measurement(&self) -> (Option<f64>, &'static str) {
         if let Some((v, u)) = self.extra {
             (Some(v), u)
@@ -48,9 +51,88 @@ impl ThermalReading {
     }
 }
 impl ThermalSnapshot {
+    /// Cache one set of supplemental rows per hardware poll. Keep the native
+    /// channels (and their sampling limit) independent from collector data.
+    pub fn update_host(
+        &mut self,
+        sensors: &Self,
+        now: Instant,
+        cpu: Option<f64>,
+        used: u64,
+        total: u64,
+    ) {
+        if self.updated_at == sensors.updated_at || !sensors.fresh(now) {
+            return;
+        }
+        let mut next = Self {
+            updated_at: sensors.updated_at,
+            ..Default::default()
+        };
+        let mut push = |group, id: &str, label: &str, value: f64, unit, source: &str| {
+            next.readings.push(ThermalReading {
+                group,
+                id: id.into(),
+                label: label.into(),
+                extra: Some((value, unit)),
+                trend: Arc::from([value]),
+                source: source.into(),
+                ..Default::default()
+            });
+        };
+        if let Some(v) = cpu.filter(|x| x.is_finite()) {
+            push(
+                ThermalGroup::Cpu,
+                "host:cpu",
+                "Загрузка CPU",
+                v,
+                "%",
+                "sysinfo",
+            );
+        }
+        if total > 0 {
+            let gib = 1073741824.;
+            push(
+                ThermalGroup::Memory,
+                "host:ram",
+                &format!("Занято из {:.1} ГиБ", total as f64 / gib),
+                used as f64 / gib,
+                "ГиБ",
+                "sysinfo",
+            );
+        }
+        let (sum, count) = sensors
+            .readings
+            .iter()
+            .filter(|r| r.per_cpu_frequency())
+            .filter_map(|r| r.extra.map(|(v, _)| v))
+            .fold((0., 0), |(s, n), v| (s + v, n + 1));
+        if count > 0 {
+            push(
+                ThermalGroup::Cpu,
+                "host:frequency",
+                "Средняя частота",
+                sum / count as f64,
+                "МГц",
+                "Среднее по доступным логическим CPU",
+            );
+        }
+        next.extend_trends(self);
+        *self = next;
+    }
     pub fn fresh(&self, now: Instant) -> bool {
         self.updated_at
             .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(12))
+    }
+    pub fn gpu_load(&self, now: Instant) -> Option<f64> {
+        if !self.fresh(now) {
+            return None;
+        }
+        self.readings
+            .iter()
+            .filter(|r| r.gpu_load)
+            .filter_map(|r| r.extra.map(|p| p.0))
+            .filter(|v| v.is_finite())
+            .reduce(f64::max)
     }
     pub fn hottest(&self, group: ThermalGroup, now: Instant) -> Option<f64> {
         if !self.fresh(now) {
@@ -794,6 +876,26 @@ mod tests {
         }
     }
 
+    #[test]
+    fn host_trends_advance_once_per_sensor_sample_and_reset_on_missing_cpu() {
+        let at = Instant::now();
+        let mut cache = ThermalSnapshot::default();
+        let mut sensors = ThermalSnapshot {
+            updated_at: Some(at),
+            ..Default::default()
+        };
+        for (offset, cpu) in [(0, Some(30.)), (0, Some(80.)), (5, Some(40.))] {
+            sensors.updated_at = Some(at + Duration::from_secs(offset));
+            cache.update_host(&sensors, sensors.updated_at.unwrap(), cpu, 1, 2);
+        }
+        assert_eq!(&*cache.readings[0].trend, &[30., 40.]);
+        for (offset, cpu) in [(10, None), (15, Some(50.))] {
+            sensors.updated_at = Some(at + Duration::from_secs(offset));
+            cache.update_host(&sensors, sensors.updated_at.unwrap(), cpu, 1, 2);
+        }
+        assert_eq!(&*cache.readings[0].trend, &[50.]);
+        assert_eq!(cache.readings[1].trend.len(), 4);
+    }
     #[test]
     fn trends_expire_and_keep_only_last_sixty() {
         let now = Instant::now();

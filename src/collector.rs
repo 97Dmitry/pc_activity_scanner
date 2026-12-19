@@ -374,6 +374,7 @@ fn run_collector(
         state
     };
     let thermal = crate::thermal::ThermalSampler::start(Arc::clone(&stop));
+    let mut host = crate::thermal::ThermalSnapshot::default();
     let mut disks = crate::disk::DiskSampler::default();
     #[cfg(target_os = "windows")]
     let mut windows_gpu = crate::windows_gpu::WindowsGpuSampler::default();
@@ -541,6 +542,19 @@ fn run_collector(
             "GPU по PID для этой ОС ещё не реализован".to_string()
         };
         crate::model::resolve_parents(&mut processes);
+        let sensors = thermal.snapshot();
+        let cpu_pct = system.global_cpu_usage().clamp(0.0, 100.0);
+        let valid_cpu = timing.sample_seconds > 0.0 && timing.sample_seconds <= 15.0;
+        if !valid_cpu {
+            host = Default::default();
+        }
+        host.update_host(
+            &sensors,
+            captured_at,
+            valid_cpu.then_some(cpu_pct as f64),
+            system.used_memory(),
+            system.total_memory(),
+        );
         let next = Snapshot {
             sampled_at: timing.sampled_at,
             sample_seconds: timing.sample_seconds,
@@ -548,15 +562,16 @@ fn run_collector(
             process_status,
             devices,
             disk_status,
-            cpu_pct: system.global_cpu_usage().clamp(0.0, 100.0),
-            thermal: thermal.snapshot(),
+            cpu_pct,
+            thermal: sensors,
+            host_trends: host.readings.clone(),
             logical_cpu_count: system.cpus().len(),
             logical_cpus: system
                 .cpus()
                 .iter()
                 .take(4096)
                 .map(|cpu| {
-                    (timing.sample_seconds > 0.0 && timing.sample_seconds <= 15.0)
+                    valid_cpu
                         .then_some(cpu.usage())
                         .filter(|value| value.is_finite())
                         .map(|value| value.clamp(0.0, 100.0))

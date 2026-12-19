@@ -124,6 +124,7 @@ pub struct Snapshot {
     pub logical_cpus: Vec<Option<f32>>,
     pub logical_cpu_count: usize,
     pub thermal: crate::thermal::ThermalSnapshot,
+    pub host_trends: Vec<crate::thermal::ThermalReading>,
     pub ram_used: u64,
     pub ram_total: u64,
     pub down_bps: f64,

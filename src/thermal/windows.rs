@@ -63,7 +63,7 @@ fn adapters(batch: &mut Batch) {
         let base = ThermalReading {
             group: ThermalGroup::Gpu,
             id: format!("wddm:{}:{}", a.AdapterLuid.HighPart, a.AdapterLuid.LowPart),
-            label: format!("WDDM GPU #{i}"),
+            label: format!("Температура · WDDM #{i}"),
             source: "WDDM AdapterPerfData".into(),
             ..Default::default()
         };
@@ -82,7 +82,7 @@ fn adapters(batch: &mut Batch) {
             if v > 0. {
                 batch.readings.push(ThermalReading {
                     id: format!("{}:{key}", base.id),
-                    label: format!("{} · {key}", base.label),
+                    label: format!("{key} · WDDM #{i}"),
                     extra: Some((v, unit)),
                     ..base.clone()
                 });

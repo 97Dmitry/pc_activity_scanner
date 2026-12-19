@@ -2,18 +2,38 @@
 
 ## Desktop redesign — acceptance
 
-- [History](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=8-368)
-  and [Compare](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=8-428)
-  open full-width tables at 960×600 and 1440×900. Keep search (Ctrl+F),
+- [History](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=52-10528)
+  opens five aligned CPU, RAM, GPU, network and process I/O plots above a
+  multi-resource app table. Default to the last hour. Never fill missing
+  measurements with zeros. [Compare](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=52-10695)
+  automatically plots up to four applications by measured CPU time in the same
+  query, with matching colours and relative bars in each metric column.
+  Both views work without selection at 960×600 and 1440×900. Keep advanced
+  analysis and custom comparison optional, with a return to automatic mode.
+  In the manual tables keep search (Ctrl+F),
   sorting and selection controls outside the scrolling rows. History opens
   computer or application charts on a separate page. Compare pins removable
-  selections even across filters, disables only unchecked boxes at four,
-  and opens a shared chart on explicit comparison of 2–4 applications.
+  selections even across filters, disables only unchecked boxes at eight,
+  and opens a shared chart on explicit comparison of 2–8 applications.
   Back restores filter, order, scroll and selection. Respect metric-specific
   coverage, gaps, zoom and details. Never export a stale selection.
-- [Settings](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=8-248)
+- Choose the resource independently of ranking. Contributions use all measured
+  applications before filtering (CPU time, resident byte-seconds, directional
+  or combined network bytes). A zero denominator is unknown. Show observed
+  means, real CPU/RAM peaks, traffic volumes and rates, GPU mean, read/write
+  I/O volumes, rates and peaks. Never substitute device counters for processes.
+- Brush the overview or enter a local range (1 minute to 7 days, aligned to
+  30 seconds) to re-query the ranking. Offer measured volume per graph step
+  as well as speed for traffic and I/O. Support wheel zoom, pan, undo,
+  event-time navigation, shared/split axes, hide/solo, additional panels,
+  native or fixed units, auto/fixed limits, step, smoothing, follow, colours,
+  fill, crosshair and legend. Save validated per-resource preferences. Never
+  smooth across gaps or replace measured peaks and totals with display values.
+- Overview cards select the trace and link to history; processes expose
+  filters and columns; sensor trends compare like units only.
+- [Settings](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=34-4825)
   groups common controls by purpose with a short explanation next to each.
-  Open recording and notifications on separate pages with a return action;
+  Separate general, startup, recording, traffic and notifications with tabs;
   hide inactive alert configuration, summarize conditions in human terms and
   edit one condition at a time with explicit save/cancel. Preserve existing
   configuration, diagnostic access and deletion confirmation.
@@ -22,8 +42,8 @@
   for the navigation, visual style, Overview, Processes and Sensors
   at 1440×900. At 960×600 keep all destinations reachable via a compact rail,
   with scrolling for wide tables and long content.
-- Overview shows live CPU, GPU, memory and network cards, one minute of CPU
-  and GPU samples and four top CPU processes independent of process filters.
+- Overview shows live CPU, GPU, memory and network cards, one minute of the
+  selected resource and its four top processes independent of process filters.
   Missing GPU readings are unknown; gaps and pauses must not be interpolated.
 - Keep detailed metrics, history navigation/export, comparison selection,
   sensor freshness, alerts, diagnostics, pause and quit accessible. History
@@ -60,8 +80,9 @@ Process lifetime identities use native creation time, with no elevation.
 ## User scenarios and acceptance criteria
 
 1. **Live overview.** Open the app and see total CPU, used/total memory, total RX/TX rate and a sorted process table. The UI must remain responsive while sampling runs in worker threads.
-2. **Explore usage.** Search original process names, paths and PIDs before grouping same-name matches. Grouping by name is enabled at startup and after resetting filters. Apply activity/network/CPU/RAM thresholds to the resulting rows or groups. Basic mode shows CPU/RAM/network and I/O rates; detailed mode adds GPU, memory details and session totals. Same-name groups expand to members. The separate tree mode uses verified parent lifetimes; filtered or exited parents are not reinserted. Expanded CSV rows carry row_kind/depth and must not be double-summed. Sort by clicking any metric header and flip direction by clicking again. Export exactly the visible, sorted results to CSV without spreadsheet formula injection or overwriting existing files. Reuse filtered/sorted rows until the snapshot or view inputs change.
+2. **Explore usage.** Search original process names, paths and PIDs before grouping same-name matches. Grouping by name is enabled at startup and after resetting filters. Apply activity/network/CPU/RAM thresholds to the resulting rows or groups. Default columns include name, PID, CPU, RAM, GPU and network rates. Offer individual columns including I/O, memory details and session totals. Same-name groups expand to members. The separate tree mode uses verified parent lifetimes; filtered or exited parents are not reinserted. Expanded CSV rows carry row_kind/depth and must not be double-summed. Sort by clicking any metric header and flip direction by clicking again. Export exactly the visible, sorted results to CSV without spreadsheet formula injection or overwriting existing files. Reuse filtered/sorted rows until the snapshot or view inputs change.
 3. **Close-to-tray.** Settings include `close_to_tray`; if a tray is available, a close request hides the window without terminating sampling. The tray menu allows restoring the window or quitting explicitly. If the tray cannot initialize, closing terminates normally and the settings page explains why.
+   Honor `start_hidden` only when the tray is available.
    A left double-click on this application's icon hides a visible, non-minimized
    window without stopping collection, regardless of `close_to_tray`. A hidden
    or minimized window is restored and focused. Use native Windows double-clicks;
@@ -74,7 +95,7 @@ Process lifetime identities use native creation time, with no elevation.
 7. **No silent platform claims.** When the OS or driver does not provide a signal, show `—` plus a status explanation. Never derive per-PID network traffic from system-wide network traffic.
 8. **Delivery.** GitHub Actions on each push to `main` runs formatting, lint, unit tests and builds on Windows and Linux with Rust 1.95.0. Linux also checks window startup/resizing with Xvfb. Normal pushes do not publish releases. Version tags matching Cargo.toml/Cargo.lock and a commit on main publish a numbered Latest release only after both builds pass, with release notes, ready-to-run Windows/Linux archives, standalone binaries and SHA256 checksums.
 
-9. **Historical analysis.** History and Compare support 5/15/30-minute, 1/6/12/24-hour and weekly ranges, previous/next/Now navigation, application search/ranking and selected-application detail. Include exited apps. Compare at most four apps on a shared scale. Render local time axes, hover values and missing-data gaps. Show observed coverage, not just the requested duration.
+9. **Historical analysis.** History and Compare support 5/15/30-minute, 1/6/12/24-hour and weekly ranges, previous/next/Now navigation, application search/ranking and selected-application detail. Include exited apps. Compare up to eight apps. Render local time axes, hover values and missing-data gaps. Show observed coverage, not just the requested duration.
 10. **History durability.** Capture on the collector thread through a bounded nonblocking recorder channel into a single SQLite worker, including hidden-window use. Initial/resume samples reset continuity. Use executable identity and per-lifetime network counter deltas; unknown/reset/gap counters must not be charged as real zero or double-integrated. Keep live monitoring usable after storage failures. Enforce schema ownership/version checks and a 512-MiB main-database page limit. Preserve committed history across restart; orderly shutdown flushes a partial bucket with bounded waiting, crashes may lose the uncommitted bucket.
 11. **History export.** Export the selected loaded historical window separately from live CSV, with real UTC/local timestamps and metric coverage. Unknown values stay empty; names/paths remain formula-safe and filenames collision-free.
 
@@ -153,16 +174,20 @@ Unavailable/unsupported values stay unknown; stale snapshots are hidden after
 12 seconds. No automatic driver/tool installation or elevation. Sensors use
 only OS and installed driver APIs, without CLI, server or companion software.
 
-Acceptance criteria for «Датчики» (0.7.1):
+Acceptance criteria for [«Датчики»](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=52-10286):
 
 - The tab is reachable at 960×600. A long list scrolls; hovering a sensor
   reveals its full name, identifier and source. Overview does not duplicate it.
-- Pin four independently expandable summaries (CPU, GPU, RAM, drives) above
-  scrolling details, even before discovery or when missing. Use the hottest
-  available temperature per group, explicitly labelled as such. Keep other
+- Show CPU, GPU, RAM and drives vertically with values and inline trends
+  immediately. Keep a separately scrollable column with one labelled usage
+  bar per logical processor. Put comparison in a separate view with explicit
+  add/remove actions for up to four same-unit readings. Keep other
   groups conditional. Classify by source/driver or hardware identifier, never
   free-form label. ACPI stays in zones even when the label mentions CPU.
-- Expanded readings include device identity, units, current, minimum, mean,
+- Each component starts expanded. Clicking its header toggles the entire
+  component for the session, including CPU frequencies and logical CPU bars
+  or drive activity. Preserve independent group choices across tab changes.
+- Readings include device identity, units, current, minimum, mean,
   maximum and a trend for the last 60 consecutive sensor samples. Reset on
   missing readings, identity/unit changes or gaps >12 s. No per-repaint samples.
 - Accept Linux hwmon fan, voltage, frequency and power channels with native
