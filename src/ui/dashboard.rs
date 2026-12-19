@@ -1,6 +1,5 @@
 use super::{ACCENT, COLORS, LINE, MUTED, PANEL, TEXT, card, format_optional_bytes, format_pct};
 use crate::{
-    metrics::MetricKind,
     model::{Snapshot, format_bytes, format_rate},
     thermal::ThermalGroup,
 };
@@ -103,15 +102,7 @@ pub(super) fn text(ui: &Ui, at: Pos2, label: &str, size: f32, color: Color32) {
 }
 
 pub(super) fn gpu(s: &Snapshot, now: Instant) -> Option<f64> {
-    if !s.thermal.fresh(now) {
-        return None;
-    }
-    s.thermal
-        .readings
-        .iter()
-        .filter(|r| r.gpu_load)
-        .filter_map(|r| r.extra.map(|p| p.0))
-        .reduce(f64::max)
+    s.thermal.gpu_load(now)
 }
 
 pub struct Sample {
@@ -128,7 +119,7 @@ impl Sample {
                 Some(s.cpu_pct),
                 gpu(s, at).map(|v| v as f32),
                 (s.ram_total > 0).then(|| 100. * s.ram_used as f32 / s.ram_total as f32),
-                Some(s.down_bps as f32),
+                (s.interface_count > 0).then_some(s.down_bps as f32),
             ],
         }
     }
@@ -138,6 +129,14 @@ impl Sample {
     }
 }
 
+fn network_max(h: &VecDeque<Sample>) -> f32 {
+    h.back().map_or(1., |last| {
+        h.iter()
+            .filter(|x| last.at.duration_since(x.at).as_secs_f32() <= 60.)
+            .filter_map(|x| x.values[3])
+            .fold(1., f32::max)
+    })
+}
 fn trace(ui: &Ui, r: Rect, h: &VecDeque<Sample>, index: usize, mini: bool) {
     let Some(last) = h.back() else { return };
     let age = |x: &Sample| last.at.duration_since(x.at).as_secs_f32();
@@ -149,7 +148,7 @@ fn trace(ui: &Ui, r: Rect, h: &VecDeque<Sample>, index: usize, mini: bool) {
                 (lo.min(v), hi.max(v))
             })
     } else {
-        (0., 100.)
+        (0., if index == 3 { network_max(h) } else { 100. })
     };
     let mut previous = None;
     let p = ui.painter_at(r.expand(2.));
@@ -239,7 +238,14 @@ fn compact_rail_last_item_receives_pointer_click_at_minimum_height() {
     assert_eq!(selected, Some(5));
 }
 
-pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) {
+pub enum Jump {
+    History(usize),
+    Processes,
+}
+pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) -> Option<Jump> {
+    let id = ui.make_persistent_id("live-resource");
+    let mut selected = ui.data(|d| d.get_temp::<usize>(id).unwrap_or(0));
+    let mut jump = None;
     let now = Instant::now();
     let ready = s.updated_at.is_some();
     let temp = s.thermal.hottest(ThermalGroup::Gpu, now);
@@ -261,18 +267,30 @@ pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) {
         ),
         (
             "Сеть",
-            format_rate(ready.then_some(s.down_bps)),
+            format_rate((ready && s.interface_count > 0).then_some(s.down_bps)),
             "Получение".into(),
         ),
     ];
     ui.spacing_mut().item_spacing = vec2(14., 14.);
     ui.columns(4, |cols| {
-        for (i, (title, value, note)) in cards.iter().enumerate() {
-            let ui = &mut cols[i];
+        for (column, i) in [0, 2, 1, 3].into_iter().enumerate() {
+            let (title, value, note) = &cards[i];
+            let ui = &mut cols[column];
             let w = ui.available_width();
             let (r, response) =
-                ui.allocate_exact_size(vec2(w, if w < 235. { 126. } else { 150. }), Sense::hover());
+                ui.allocate_exact_size(vec2(w, if w < 235. { 115. } else { 134. }), Sense::click());
+            if response.clicked() {
+                selected = i;
+                ui.data_mut(|d| d.insert_temp(id, i));
+            }
             ui.painter().rect_filled(r, 14, PANEL);
+            if selected == i || response.hovered() {
+                ui.painter().hline(
+                    (r.left() + 16.)..=(r.right() - 16.),
+                    r.bottom() - 2.,
+                    (3., COLORS[i]),
+                );
+            }
             let a = r.min + vec2(17., 28.);
             ui.painter().circle_filled(a + vec2(4., 0.), 4., COLORS[i]);
             text(ui, a + vec2(18., 0.), title, 16., MUTED);
@@ -281,7 +299,7 @@ pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) {
                 a + vec2(0., 37.),
                 value,
                 if w < 235. { 21. } else { 27. },
-                TEXT,
+                COLORS[i],
             );
             text(ui, r.left_bottom() + vec2(17., -32.), note, 14., MUTED);
             let chart = Rect::from_min_max(
@@ -303,19 +321,45 @@ pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) {
             }
         }
     });
+    ui.horizontal(|ui| {
+        ui.heading(format!(
+            "{} за минуту",
+            ["Процессор", "Видеокарта", "Память", "Приём"][selected]
+        ));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("История").clicked() {
+                jump = Some(Jump::History([0, 5, 1, 3][selected]));
+            }
+            if ui.button("Процессы").clicked() {
+                jump = Some(Jump::Processes);
+            }
+        });
+    });
     card().show(ui, |ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 226.), Sense::hover());
-        text(ui, r.min + vec2(0., 16.), "Нагрузка за минуту", 19., TEXT);
-        for (i, name) in ["CPU", "GPU"].iter().enumerate() {
-            let at = r.right_top() + vec2(-290. + i as f32 * 145., 16.);
-            ui.painter().circle_filled(at, 4., COLORS[i]);
-            text(ui, at + vec2(12., 0.), name, 14., TEXT);
-        }
-        let plot = Rect::from_min_max(r.min + vec2(58., 58.), r.max - vec2(4., 32.));
+        let (r, _) = ui.allocate_exact_size(
+            vec2(
+                ui.available_width(),
+                if ui.available_width() < 960. {
+                    142.
+                } else {
+                    200.
+                },
+            ),
+            Sense::hover(),
+        );
+        let plot = Rect::from_min_max(
+            r.min + vec2(if selected == 3 { 105. } else { 58. }, 10.),
+            r.max - vec2(4., 32.),
+        );
         for i in 0..=4 {
             let y = plot.bottom() - plot.height() * i as f32 / 4.;
             ui.painter().hline(plot.x_range(), y, (1., LINE));
-            text(ui, pos2(r.left(), y), &format!("{} %", i * 25), 13., MUTED);
+            let label = if selected == 3 {
+                format_rate(Some(network_max(h) as f64 * i as f64 / 4.))
+            } else {
+                format!("{} %", i * 25)
+            };
+            text(ui, pos2(r.left(), y), &label, 13., MUTED);
         }
         for i in 0..=6 {
             let t = if i == 6 {
@@ -334,19 +378,23 @@ pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) {
                 MUTED,
             );
         }
-        for i in 0..2 {
-            trace(ui, plot, h, i, false);
-        }
+        trace(ui, plot, h, selected, false);
     });
     card().show(ui, |ui| {
-        ui.heading("Процессы по нагрузке");
+        ui.heading("Лидеры по нагрузке");
+        let score = |r: &crate::model::ProcessRow| match selected {
+            1 => r.gpu_pct.map(f64::from),
+            2 => r.ram_bytes.map(|v| v as f64),
+            3 => r.down_bps,
+            _ => r.cpu_pct.map(f64::from),
+        };
         let mut top = [None; 4];
         for row in &s.process_rows {
-            let Some(cpu) = row.cpu_pct else { continue };
+            let Some(value) = score(row) else { continue };
             if let Some(i) = top
                 .iter()
                 .position(|old: &Option<&crate::model::ProcessRow>| {
-                    old.is_none_or(|x| x.cpu_pct < Some(cpu))
+                    old.is_none_or(|x| score(x) < Some(value))
                 })
             {
                 top[i..].rotate_right(1);
@@ -368,8 +416,8 @@ pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) {
                     .circle_filled(r.left_center() + vec2(5., 0.), 4., COLORS[i]);
             }
             for (j, label) in labels.iter().enumerate() {
-                let color = if j == 1 {
-                    ACCENT
+                let color = if j == [1, 3, 2, 5][selected] {
+                    COLORS[selected]
                 } else if index.is_some() {
                     TEXT
                 } else {
@@ -395,7 +443,7 @@ pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) {
             ui.painter().hline(r.x_range(), r.bottom(), (1., LINE));
         };
         line(
-            ["Приложение", "CPU", "Память", "GPU", "Чтение", "Получение"],
+            ["Приложение", "CPU", "Память", "GPU", "PID", "Получение"],
             None,
         );
         for (i, row) in top.into_iter().flatten().enumerate() {
@@ -405,14 +453,15 @@ pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) {
                     &format_pct(row.cpu_pct),
                     &format_optional_bytes(row.ram_bytes),
                     &format_pct(row.gpu_pct),
-                    &format_rate(row.metrics.get(&MetricKind::IoRead).copied()),
+                    &row.pid.to_string(),
                     &format_rate(row.down_bps),
                 ],
                 Some(i),
             );
         }
         if top[0].is_none() {
-            ui.colored_label(MUTED, "Нет измерений CPU по процессам");
+            ui.colored_label(MUTED, "Нет измерений этого ресурса по процессам");
         }
     });
+    jump
 }

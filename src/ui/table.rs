@@ -4,40 +4,39 @@ use egui_extras::{Column, TableBuilder};
 
 use super::{ACCENT, MUTED, format_optional_bytes, format_pct};
 
+pub fn default_columns() -> [bool; 20] {
+    SortColumn::ALL.map(|(c, _)| {
+        matches!(
+            c,
+            SortColumn::Name
+                | SortColumn::Pid
+                | SortColumn::Cpu
+                | SortColumn::Ram
+                | SortColumn::Gpu
+                | SortColumn::Down
+                | SortColumn::Up
+        )
+    })
+}
 pub fn process_table(
     ui: &mut egui::Ui,
     rows: &[ProcessRow],
     sort: &mut SortOrder,
     selected_process: &mut Option<ProcessIdentity>,
-    detailed: bool,
+    visible: &[bool; 20],
     view: &mut ProcessView,
 ) {
     let columns = SortColumn::ALL
         .into_iter()
-        .filter(|(column, _)| {
-            detailed
-                || matches!(
-                    column,
-                    SortColumn::Name
-                        | SortColumn::Pid
-                        | SortColumn::Cpu
-                        | SortColumn::Ram
-                        | SortColumn::Gpu
-                        | SortColumn::Down
-                        | SortColumn::Up
-                        | SortColumn::Metric(
-                            crate::metrics::MetricKind::IoRead
-                                | crate::metrics::MetricKind::IoWrite
-                        )
-                )
-        })
+        .zip(visible)
+        .filter_map(|(col, show)| show.then_some(col))
         .collect::<Vec<_>>();
     egui::ScrollArea::horizontal()
         .id_salt("process-table-horizontal")
         .show(ui, |ui| {
-            ui.set_min_width(if detailed { 1240.0 } else { 740.0 });
+            ui.set_min_width(210.+(columns.len()-1) as f32*102.);
             let mut builder = TableBuilder::new(ui)
-                .id_salt(("processes-table", detailed))
+                .id_salt(("processes-table", visible))
                 .striped(false)
                 .resizable(true)
                 .auto_shrink([false, false]);

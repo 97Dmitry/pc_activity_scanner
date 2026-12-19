@@ -36,6 +36,9 @@
   use unique test namespaces and must never change host or production tasks.
 - History query failures are distinct from recording/storage warnings. Keep the
   displayed query and snapshot paired during background refresh and CSV export.
+- `Metric::ALL` in `src/ui/history/resource.rs` defines the persisted order of
+  `Settings.charts`. Changing its order or length requires a settings migration
+  and matching validation. Keep plot reduction separate from ranking and CSV.
 - Tests belong beside the Rust implementation. For accounting/parsers/settings,
   reproduce defects before fixing them. Required checks: `cargo fmt --all --
   --check`, `cargo clippy --all-targets --locked -- -D warnings`,

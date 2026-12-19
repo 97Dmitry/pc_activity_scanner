@@ -139,6 +139,7 @@ impl Store {
                 [bucket.observed_until],
             )?;
             save_metric(&tx, &bucket, 0, &bucket.system, bucket.last_seen)?;
+            save_extra(&tx, bucket.timestamp, 0, "", "", &bucket.system.extra)?;
             for (key, app) in &bucket.applications {
                 tx.execute("INSERT INTO applications(identity,name,executable) VALUES (?1,?2,?3) ON CONFLICT(identity) DO UPDATE SET name=excluded.name,executable=excluded.executable",params![key,app.name,app.executable])?;
                 let id: i64 = tx.query_row(
@@ -163,6 +164,7 @@ impl Store {
         if query.to <= query.from
             || query.to.saturating_sub(query.from) > MAX_RANGE
             || query.application_ids.len() > MAX_COMPARISON_APPS
+            || (query.cpu_leaders && !query.application_ids.is_empty())
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -211,7 +213,22 @@ impl Store {
         })?;
         data.applications = rows.collect::<Result<_, _>>()?;
         self.extra_summaries(query, &mut data)?;
-        for id in &query.application_ids {
+        // The summary query orders by measured CPU integral, then stable id.
+        // Resolve automatic selection here so refresh cannot mix two windows.
+        let leaders: Vec<_>;
+        let ids = if query.cpu_leaders {
+            leaders = data
+                .applications
+                .iter()
+                .filter(|a| a.cpu_seconds.is_some())
+                .take(4)
+                .map(|a| a.id)
+                .collect();
+            &leaders
+        } else {
+            &query.application_ids
+        };
+        for id in ids {
             if data.series.iter().any(|s| s.application.id == *id) {
                 continue;
             }
@@ -450,11 +467,42 @@ mod tests {
     }
     fn query() -> HistoryQuery {
         HistoryQuery {
+            cpu_leaders: false,
             request_id: 42,
             from: 0,
             to: 1000,
             application_ids: vec![],
         }
+    }
+
+    #[test]
+    fn automatic_series_follow_measured_cpu_time_in_this_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("auto")).unwrap();
+        let mut first = bucket(30);
+        for i in 1..=5 {
+            let mut app = first.applications["path:/a"].clone();
+            app.name = format!("app{i}");
+            app.metric.cpu_sum = 50. * i as f64;
+            app.metric.cpu_seconds = if i == 1 { 1. } else { 10. };
+            first.applications.insert(app.name.clone(), app);
+        }
+        let mut last = bucket(90);
+        let metric = &mut last.applications.get_mut("path:/a").unwrap().metric;
+        metric.cpu_sum = 0.;
+        metric.cpu_seconds = 0.;
+        store.save(vec![first, last]).unwrap();
+        let mut q = HistoryQuery {
+            cpu_leaders: true,
+            ..query()
+        };
+        let data = store.query(&q).unwrap();
+        assert_eq!(data.applications.len(), 6);
+        assert_eq!(data.series.len(), 4);
+        assert_eq!(data.series[0].application.name, "app5");
+        assert_eq!(data.series[3].application.name, "app3");
+        q.from = 90;
+        assert!(store.query(&q).unwrap().series.is_empty());
     }
 
     #[test]
@@ -490,11 +538,23 @@ mod tests {
                     peak: 250.0,
                 },
             );
+        b.system.extra.insert(
+            MetricKind::IoRead,
+            super::super::aggregation::ExtraMetric {
+                sum: 1500.,
+                seconds: 5.,
+                peak: 450.,
+            },
+        );
         s.save(vec![b.clone(), b]).unwrap();
         drop(s);
         let mut s = Store::open(&path).unwrap();
         let data = s.query(&query()).unwrap();
         let m = &data.applications[0].metrics[&MetricKind::IoRead];
+        assert!(data.systems[0].metrics.is_empty());
+        let io = &data.systems[1].metrics[&MetricKind::IoRead];
+        assert_eq!((io.integral, io.observed_secs, io.peak), (3000., 10., 450.));
+        assert!(data.devices.is_empty());
         assert_eq!(m.average, 200.0);
         assert_eq!(m.integral, 2000.0);
         assert_eq!(m.observed_secs, 10.0);
@@ -925,6 +985,7 @@ mod long_range_tests {
         seed_twelve_hours(&path, end, false).unwrap();
         let store = Store::open(&path).unwrap();
         let mut query = HistoryQuery {
+            cpu_leaders: false,
             from: end - 43200,
             to: end,
             application_ids: vec![],

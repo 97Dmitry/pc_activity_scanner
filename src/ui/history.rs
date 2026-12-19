@@ -2,40 +2,35 @@
 use super::{ACCENT, MUTED, RAM};
 use crate::history::{HistoryService, types::*};
 use crate::history_export::export_history;
+use crate::metrics::MetricKind;
 use crate::model::{format_bytes, format_rate};
+use crate::settings::ChartOptions;
 use chrono::{DateTime, Local};
 use eframe::egui;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod resource;
 mod workspace;
+use resource::{Metric, Ranking};
 
 pub const GPU: egui::Color32 = super::COLORS[1];
 pub const NETWORK: egui::Color32 = egui::Color32::from_rgb(95, 211, 163);
-const APP_COLORS: [egui::Color32; 4] = [GPU, super::COLORS[2], ACCENT, RAM];
+const APP_COLORS: [egui::Color32; MAX_COMPARISON_APPS] = [
+    ACCENT,
+    GPU,
+    super::COLORS[2],
+    RAM,
+    egui::Color32::from_rgb(252, 139, 160),
+    egui::Color32::from_rgb(106, 222, 247),
+    egui::Color32::from_rgb(211, 229, 126),
+    egui::Color32::from_rgb(239, 146, 241),
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HistoryMode {
     Applications,
     Compare,
-}
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Ranking {
-    #[default]
-    Cpu,
-    Activity,
-    Contribution,
-    Ram,
-    Traffic,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Metric {
-    Cpu,
-    Ram,
-    RamPercent(u64),
-    Gpu,
-    Download,
-    Upload,
 }
 impl Metric {
     fn value(self, p: &HistoryPoint) -> Option<f64> {
@@ -49,6 +44,8 @@ impl Metric {
             Self::Gpu => p.gpu_avg,
             Self::Download => p.down_bps,
             Self::Upload => p.up_bps,
+            Self::Traffic => Some(p.up_bps? + p.down_bps?),
+            Self::Read | Self::Write => Some(p.metrics.get(&self.io())?.average),
         }
     }
     fn observed(self, point: &HistoryPoint) -> f64 {
@@ -56,19 +53,24 @@ impl Metric {
             Self::Cpu => point.cpu_observed_secs,
             Self::Ram | Self::RamPercent(_) => point.ram_observed_secs,
             Self::Gpu => point.gpu_observed_secs,
-            Self::Download | Self::Upload => point.network_observed_secs,
+            Self::Download | Self::Upload | Self::Traffic => point.network_observed_secs,
+            Self::Read | Self::Write => point
+                .metrics
+                .get(&self.io())
+                .map_or(0., |m| m.observed_secs),
         }
     }
     fn format(self, value: f64) -> String {
         match self {
             Self::Cpu | Self::Gpu | Self::RamPercent(_) => format!("{value:.1}%"),
             Self::Ram => format_bytes(value.max(0.0) as u64),
-            Self::Download | Self::Upload => format_rate(Some(value)),
+            _ => format_rate(Some(value)),
         }
     }
 }
 #[derive(Clone, PartialEq, Eq)]
 struct QueryIntent {
+    cpu_leaders: bool,
     seconds: i64,
     end: Option<i64>,
     mode: HistoryMode,
@@ -83,11 +85,21 @@ pub struct HistoryUi {
     displayed: Option<Arc<HistoryView>>,
     intent: Option<QueryIntent>,
     pending_zoom: Option<(i64, i64)>,
+    undo: Vec<(i64, Option<i64>)>,
+    pub charts: [ChartOptions; 8],
+    pub save_charts: bool,
+    draft: Option<(usize, ChartOptions, bool, Vec<i64>)>,
+    range_edit: Option<[String; 2]>,
+    hidden: Vec<i64>,
     last_request: Option<Instant>,
     pickers: [workspace::Picker; 2],
     show_chart: [bool; 2],
+    manual: [bool; 2],
+    detailed_comparison: bool,
     selected: Option<i64>,
     compare: Vec<i64>,
+    // Only identity survives a window change, never a previous measurement.
+    compare_labels: Vec<ApplicationSummary>,
     metric: Metric,
     details: bool,
     export: Option<mpsc::Receiver<Result<std::path::PathBuf, String>>>,
@@ -98,18 +110,27 @@ pub struct HistoryUi {
 impl Default for HistoryUi {
     fn default() -> Self {
         Self {
-            seconds: 15 * 60,
+            seconds: 3600,
             end: None,
             query: HistoryQuery::default(),
             requested_query: HistoryQuery::default(),
             displayed: None,
             intent: None,
             pending_zoom: None,
+            undo: Vec::new(),
+            charts: Default::default(),
+            save_charts: false,
+            draft: None,
+            range_edit: None,
+            hidden: Vec::new(),
             last_request: None,
             pickers: Default::default(),
             show_chart: [false; 2],
+            manual: [false; 2],
+            detailed_comparison: false,
             selected: None,
             compare: Vec::new(),
+            compare_labels: Vec::new(),
             metric: Metric::Cpu,
             details: false,
             export: None,
@@ -120,13 +141,51 @@ impl Default for HistoryUi {
     }
 }
 impl HistoryUi {
+    /// Sidebar navigation always opens a summary. Retain the manual list and
+    /// filters for the next drill-down, but do not request their series here.
+    pub fn landing(&mut self, mode: HistoryMode) {
+        let index = usize::from(mode == HistoryMode::Compare);
+        self.manual[index] = false;
+        self.show_chart[index] = false;
+        if mode == HistoryMode::Applications {
+            self.selected = None;
+        }
+        self.detailed_comparison = false;
+        self.hidden.clear();
+        self.draft = None;
+        self.details = false;
+        self.range_edit = None;
+    }
+    pub fn explore(&mut self, resource: usize, at: Option<i64>) {
+        self.manual[0] = true;
+        self.selected = None;
+        self.show_chart[0] = false;
+        self.pickers[0] = workspace::Picker::new(Metric::ALL[resource]);
+        self.end = at.map(|t| t.div_euclid(30) * 30 + 60);
+        self.draft = None;
+        self.details = false;
+        self.seconds = if at.is_some() { 120 } else { 900 };
+        self.undo.clear();
+        self.invalidate();
+    }
     pub fn invalidate(&mut self) {
         self.last_request = None;
     }
+    fn remember_window(&mut self) {
+        if self.undo.len() == 32 {
+            self.undo.remove(0);
+        }
+        self.undo.push((self.seconds, self.end));
+    }
     pub fn cleared(&mut self) {
+        self.manual = [false; 2];
+        self.detailed_comparison = false;
         self.show_chart = [false; 2];
         self.selected = None;
         self.compare.clear();
+        self.compare_labels.clear();
+        self.hidden.clear();
+        self.draft = None;
         self.displayed = None;
         self.invalidate();
     }
@@ -137,6 +196,7 @@ impl HistoryUi {
             HistoryMode::Compare => Vec::new(),
         };
         let intent = QueryIntent {
+            cpu_leaders: mode == HistoryMode::Compare && !self.manual[1],
             seconds: self.seconds,
             end: self.end,
             mode,
@@ -144,7 +204,9 @@ impl HistoryUi {
         };
         self.set_intent(intent.clone());
         let refresh = self.last_request.is_none()
-            || (self.end.is_none()
+            || (self
+                .end
+                .is_none_or(|end| end >= chrono::Utc::now().timestamp() - BUCKET_SECONDS)
                 && self
                     .last_request
                     .is_some_and(|t| t.elapsed() >= Duration::from_secs(15)));
@@ -160,6 +222,7 @@ impl HistoryUi {
             from,
             to,
             application_ids: intent.ids,
+            cpu_leaders: intent.cpu_leaders,
         };
         if service.request(query.clone()) {
             self.requested_query = query;
@@ -176,7 +239,8 @@ impl HistoryUi {
                 .is_some_and(|old| old.mode != intent.mode)
             {
                 self.details = false;
-                self.metric = Metric::Cpu;
+                self.draft = None;
+                self.hidden.clear();
             }
             // The ranking covers all apps, independent of the requested series.
             let reuse_ranking = self.intent.as_ref().is_some_and(|old| {
@@ -225,17 +289,35 @@ impl HistoryUi {
         self.poll_export();
         let comparing = mode == HistoryMode::Compare;
         let index = usize::from(comparing);
-        if self.show_chart[index]
+        if self.manual[index]
+            && (!comparing || !self.show_chart[1] || self.detailed_comparison)
             && (ui
-                .button(if comparing {
-                    "‹  Изменить выбор"
+                .button(if self.show_chart[index] {
+                    if comparing {
+                        "‹  Свой список"
+                    } else {
+                        "‹  К разбору"
+                    }
                 } else {
-                    "‹  История"
+                    if comparing {
+                        "‹  Автоподбор"
+                    } else {
+                        "‹  К сводке"
+                    }
                 })
                 .clicked()
-                || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+                || (self.draft.is_none()
+                    && self.range_edit.is_none()
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))))
         {
-            self.show_chart[index] = false;
+            if comparing && self.detailed_comparison {
+                self.detailed_comparison = false;
+            } else if self.show_chart[index] {
+                self.show_chart[index] = false;
+            } else {
+                self.manual[index] = false;
+            }
+            self.draft = None;
             self.details = false;
             if !comparing {
                 self.selected = None;
@@ -261,8 +343,8 @@ impl HistoryUi {
             let range = ui.label(
                 egui::RichText::new(format!(
                     "{} — {}",
-                    time(display_from, "%d.%m %H:%M"),
-                    time(display_to, "%d.%m %H:%M %Z")
+                    time(display_from, "%d.%m %H:%M:%S"),
+                    time(display_to, "%d.%m %H:%M:%S %Z")
                 ))
                 .color(MUTED),
             );
@@ -288,8 +370,8 @@ impl HistoryUi {
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if comparing && !self.show_chart[1] {
-                    ui.weak("Выберите от 2 до 4 приложений");
+                if comparing && self.manual[1] && !self.show_chart[1] {
+                    ui.weak("Выберите от 2 до 8 приложений");
                     return;
                 }
                 if ui
@@ -368,8 +450,17 @@ impl HistoryUi {
             ui.label(if view.status.enabled { "История появляется во время работы приложения. Выберите другой период или дождитесь записи первого интервала." } else { "Запись выключена. Сохранённые периоды доступны; включить запись можно в настройках." });
             return;
         }
-        self.workspace(ui, &view.data, mode);
+        if !self.manual[index] || (comparing && self.show_chart[1] && !self.detailed_comparison) {
+            if comparing && !series_ready {
+                ui.spinner();
+            } else {
+                self.summary(ui, &view.data, comparing);
+            }
+        } else {
+            self.workspace(ui, &view.data, mode);
+        }
         if let Some((from, to)) = self.pending_zoom.take() {
+            self.remember_window();
             self.seconds = to - from;
             self.end = Some(to);
             self.invalidate();
@@ -390,6 +481,9 @@ fn time(timestamp: i64, pattern: &str) -> String {
         .unwrap_or_else(|| "—".into())
 }
 fn duration(seconds: f64) -> String {
+    if seconds > 0. && seconds < 1. {
+        return "< 1 с".into();
+    }
     let seconds = seconds.max(0.0) as u64;
     if seconds >= 3600 {
         format!("{} ч {:02} м", seconds / 3600, seconds % 3600 / 60)
@@ -405,7 +499,7 @@ fn zoom_window(start: i64, end: i64) -> (i64, i64) {
     let from = start.min(end).div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS;
     let to = start.max(end).div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS
         + i64::from(start.max(end).rem_euclid(BUCKET_SECONDS) != 0) * BUCKET_SECONDS;
-    (from, (from + 60).max(to).min(from + 86400))
+    (from, (from + 60).max(to).min(from + 7 * 86400))
 }
 fn coverage(observed: f64, seconds: i64) -> f64 {
     (observed / seconds.max(1) as f64 * 100.0).clamp(0.0, 100.0)
@@ -417,13 +511,44 @@ fn optional_bytes(bytes: Option<f64>) -> String {
 // A missing metric or a missing 30-second bucket breaks the line. No interpolation
 // across application shutdown, recording pause, or disabled metric collection.
 fn segments(points: &[HistoryPoint], metric: Metric) -> Vec<Vec<(i64, f64)>> {
+    traces(points, metric, false)
+}
+fn traces(points: &[HistoryPoint], metric: Metric, peak: bool) -> Vec<Vec<(i64, f64)>> {
+    graph_runs(points, metric, peak, false)
+}
+fn graph_runs(
+    points: &[HistoryPoint],
+    metric: Metric,
+    peak: bool,
+    volume: bool,
+) -> Vec<Vec<(i64, f64)>> {
+    measured_runs(points, |point| {
+        let value = (if peak {
+            metric.peak(point)
+        } else if volume {
+            metric
+                .value(point)
+                .filter(|_| metric.observed(point) > 0.)
+                .map(|rate| rate * metric.observed(point))
+        } else {
+            metric.value(point)
+        })
+        .filter(|v| v.is_finite());
+        (value, metric.observed(point))
+    })
+}
+
+fn measured_runs(
+    points: &[HistoryPoint],
+    sample: impl Fn(&HistoryPoint) -> (Option<f64>, f64),
+) -> Vec<Vec<(i64, f64)>> {
     let mut result = Vec::new();
     let mut current = Vec::new();
     let mut previous = None;
     let mut previous_complete = false;
     for point in points {
-        let value = metric.value(point).filter(|v| v.is_finite());
-        let complete = metric.observed(point) >= BUCKET_SECONDS as f64 - 0.01;
+        let (value, seconds) = sample(point);
+        let complete = seconds >= BUCKET_SECONDS as f64 - 0.01;
         if (value.is_none()
             || (previous.is_some() && (!previous_complete || !complete))
             || previous
@@ -466,28 +591,114 @@ fn axis_time_format(span: i64) -> &'static str {
         "%H:%M"
     }
 }
+impl ChartOptions {
+    fn axis_label(self, m: Metric, value: f64) -> String {
+        if self.volume {
+            self.bytes(value, "")
+        } else {
+            self.format(m, value)
+        }
+    }
+    fn step_size(self) -> i64 {
+        [30, 60, 300, 900][self.step as usize]
+    }
+    fn format(self, m: Metric, value: f64) -> String {
+        if self.unit == 0 || matches!(m, Metric::Cpu | Metric::Gpu | Metric::RamPercent(_)) {
+            return m.format(value);
+        }
+        let suffix = if m == Metric::Ram { "" } else { "/с" };
+        self.bytes(value, suffix)
+    }
+    fn bytes(self, value: f64, suffix: &str) -> String {
+        if self.unit == 0 {
+            return format_bytes(value.max(0.) as u64);
+        }
+        let unit = ["", "КиБ", "МиБ", "ГиБ"][self.unit as usize];
+        format!(
+            "{:.2} {unit}{suffix}",
+            value / 1024f64.powi(self.unit as i32)
+        )
+    }
+}
+
+// Each run contains only complete contiguous samples, or one partial observation.
+// Reduce within a run so a coarse step never joins two sides of a gap.
+fn reduce_run(
+    run: &[(i64, f64)],
+    opts: ChartOptions,
+    peak: bool,
+    from: i64,
+) -> Vec<(i64, i64, f64)> {
+    let mut out = Vec::new();
+    let step = opts.step_size();
+    let mut rest = run;
+    while let Some(&(start, _)) = rest.first() {
+        let boundary = from + ((start - from).div_euclid(step) + 1) * step;
+        let n = rest.partition_point(|(t, _)| *t < boundary);
+        let (slice, next) = rest.split_at(n);
+        let v = if peak {
+            slice.iter().map(|x| x.1).fold(0., f64::max)
+        } else if opts.volume {
+            slice.iter().map(|x| x.1).sum()
+        } else {
+            slice.iter().map(|x| x.1).sum::<f64>() / n as f64
+        };
+        out.push((start, slice[n - 1].0 + BUCKET_SECONDS, v));
+        rest = next;
+    }
+    if !peak && !opts.volume && opts.smoothing > 1 {
+        for i in (1..out.len()).rev() {
+            let window = &out[(i + 1).saturating_sub(opts.smoothing as usize)..=i];
+            out[i].2 = window
+                .iter()
+                .map(|&(a, b, v)| v * (b - a) as f64)
+                .sum::<f64>()
+                / (window.last().unwrap().1 - window[0].0) as f64;
+        }
+    }
+    out
+}
+
+// The full-resolution run remains available for hover and statistics. Keep
+// endpoints and both extrema in time order within each screen pixel.
+fn screen_points(points: &mut Vec<egui::Pos2>) {
+    let mut start = 0;
+    let mut written = 0;
+    while start < points.len() {
+        let mut low = start;
+        let mut high = start;
+        let mut end = start + 1;
+        while end < points.len() && points[end].x.floor() == points[start].x.floor() {
+            if points[end].y < points[low].y {
+                low = end;
+            }
+            if points[end].y > points[high].y {
+                high = end;
+            }
+            end += 1;
+        }
+        let mut last = None;
+        for i in [start, low.min(high), low.max(high), end - 1] {
+            if last != Some(i) {
+                points[written] = points[i];
+                written += 1;
+                last = Some(i);
+            }
+        }
+        start = end;
+    }
+    points.truncate(written);
+}
+
 fn plot(
     ui: &mut egui::Ui,
-    title: &str,
+    opts: &ChartOptions,
     lines: &[ChartLine<'_>],
     metric: Metric,
     query: &HistoryQuery,
     zoom: &mut Option<(i64, i64)>,
     height: f32,
 ) -> Option<i64> {
-    if !title.is_empty() {
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.strong(title);
-            if lines.len() == 1
-                && let Some(last) = lines
-                    .first()
-                    .and_then(|l| l.points.iter().rev().find_map(|p| metric.value(p)))
-            {
-                ui.label(egui::RichText::new(metric.format(last)).color(lines[0].color));
-            }
-        });
-    }
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(160.0), height + 39.0),
         egui::Sense::click_and_drag(),
@@ -499,13 +710,32 @@ fn plot(
     let painter = ui.painter_at(rect);
     let graph_painter = painter.with_clip_rect(area);
     painter.rect_filled(area, 4.0, super::PANEL);
-    let max = axis_max(
-        metric,
-        lines
-            .iter()
-            .flat_map(|line| line.points)
-            .filter_map(|point| metric.value(point)),
-    );
+    let mut runs = Vec::new();
+    for line in lines {
+        for peak in [false, true] {
+            if (peak && opts.peaks == 0) || (!peak && opts.peaks == 1) {
+                continue;
+            }
+            let raw = if opts.volume {
+                graph_runs(line.points, line.metric, false, true)
+            } else if peak {
+                traces(line.points, line.metric, true)
+            } else {
+                segments(line.points, line.metric)
+            };
+            for run in raw {
+                runs.push((line, peak, reduce_run(&run, *opts, peak, query.from)));
+            }
+        }
+    }
+    let values = runs.iter().flat_map(|(_, _, r)| r.iter().map(|p| p.2));
+    let max = opts.ceiling.unwrap_or_else(|| {
+        if opts.auto_scale {
+            values.fold(1., f64::max) * 1.05
+        } else {
+            axis_max(metric, values)
+        }
+    });
     let span = (query.to - query.from).max(1) as f64;
     let position = |t: i64, v: f64| {
         egui::pos2(
@@ -514,6 +744,9 @@ fn plot(
         )
     };
     for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        if height < 95. && fraction != 0. && fraction != 1. {
+            continue;
+        }
         let y = area.bottom() - fraction * area.height();
         painter.line_segment(
             [egui::pos2(area.left(), y), egui::pos2(area.right(), y)],
@@ -522,7 +755,7 @@ fn plot(
         painter.text(
             egui::pos2(area.left() - 8.0, y),
             egui::Align2::RIGHT_CENTER,
-            metric.format(fraction as f64 * max),
+            opts.axis_label(metric, fraction as f64 * max),
             egui::FontId::proportional(14.0),
             MUTED,
         );
@@ -548,21 +781,46 @@ fn plot(
             MUTED,
         );
     }
-    let mut has_values = false;
-    for line in lines {
-        for segment in segments(line.points, line.metric) {
-            has_values = true;
-            if segment.len() == 1 {
-                graph_painter.circle_filled(position(segment[0].0, segment[0].1), 2.0, line.color);
-            } else {
-                graph_painter.add(egui::Shape::line(
-                    segment.into_iter().map(|(t, v)| position(t, v)).collect(),
-                    egui::Stroke::new(2.0, line.color),
-                ));
+    for (line, peak, run) in &runs {
+        let mut points: Vec<_> = run.iter().map(|&(t, _, v)| position(t, v)).collect();
+        if points.len() > area.width() as usize * 4 {
+            screen_points(&mut points);
+        }
+        if points.len() == 1 {
+            graph_painter.circle_filled(points[0], 2., line.color);
+            continue;
+        }
+        if opts.fill && (!peak || opts.peaks == 1) {
+            let mut mesh = egui::Mesh::default();
+            for p in &points {
+                let i = mesh.vertices.len() as u32;
+                mesh.colored_vertex(*p, line.color.linear_multiply(0.22));
+                mesh.colored_vertex(
+                    egui::pos2(p.x, area.bottom()),
+                    line.color.linear_multiply(0.025),
+                );
+                if i >= 2 {
+                    mesh.add_triangle(i - 2, i - 1, i);
+                    mesh.add_triangle(i, i - 1, i + 1);
+                }
             }
+            graph_painter.add(egui::Shape::mesh(mesh));
+        }
+        if *peak && opts.peaks == 2 {
+            // Bound dash geometry even for a week of alternating peaks.
+            let length: f32 = points.windows(2).map(|p| p[0].distance(p[1])).sum();
+            let scale = (length / (area.width() * 9.)).max(1.);
+            graph_painter.extend(egui::Shape::dashed_line(
+                &points,
+                (1.5, line.color),
+                5. * scale,
+                4. * scale,
+            ));
+        } else {
+            graph_painter.add(egui::Shape::line(points, (2., line.color)));
         }
     }
-    if !has_values {
+    if runs.is_empty() {
         painter.text(
             area.center(),
             egui::Align2::CENTER_CENTER,
@@ -571,10 +829,50 @@ fn plot(
             MUTED,
         );
     }
+    let timestamp = navigate_plot(ui, &response, area, query, zoom)?;
+    if let Some(pointer) = response.hover_pos() {
+        let bucket = timestamp.div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS;
+        let crosshair_x = position(bucket, 0.0).x;
+        if !opts.hide_cursor {
+            painter.vline(crosshair_x, area.y_range(), (0.8, MUTED));
+        }
+        return plot_hint(response, pointer, &runs, opts, position, timestamp);
+    }
+    None
+}
+
+fn navigate_plot(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    area: egui::Rect,
+    query: &HistoryQuery,
+    zoom: &mut Option<(i64, i64)>,
+) -> Option<i64> {
+    let span = (query.to - query.from).max(1) as f64;
+    let graph_painter = ui.painter_at(area);
+    let position = |t: i64| area.left() + ((t - query.from) as f64 / span) as f32 * area.width();
     let timestamp_at = |x: f32| {
         query.from + (((x - area.left()) / area.width()).clamp(0.0, 1.0) as f64 * span) as i64
     };
     let drag_id = response.id.with("time-selection");
+    let pan_id = response.id.with("time-pan");
+    if response.drag_started_by(egui::PointerButton::Secondary)
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+    {
+        ui.data_mut(|data| data.insert_temp(pan_id, origin.x));
+    }
+    if response.drag_stopped_by(egui::PointerButton::Secondary)
+        && let Some(start) = ui.data_mut(|data| data.remove_temp::<f32>(pan_id))
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let dx = pointer.x - start;
+        let shift = (dx / area.width() * span as f32 / 30.).round() as i64 * 30;
+        let now = chrono::Utc::now().timestamp().div_euclid(30) * 30;
+        let end = (query.to - shift).min(now);
+        if end != query.to {
+            *zoom = Some((end - span as i64, end));
+        }
+    }
     if response.drag_started_by(egui::PointerButton::Primary)
         && let Some(pointer) = ui
             .input(|input| input.pointer.press_origin())
@@ -592,14 +890,14 @@ fn plot(
         let end = timestamp_at(pointer.x);
         graph_painter.rect_filled(
             egui::Rect::from_x_y_ranges(
-                position(start.min(end), 0.0).x..=position(start.max(end), 0.0).x,
+                position(start.min(end))..=position(start.max(end)),
                 area.y_range(),
             ),
             0.0,
             ACCENT.linear_multiply(0.2),
         );
         if response.drag_stopped_by(egui::PointerButton::Primary)
-            && (position(start, 0.0).x - pointer.x).abs() >= 5.0
+            && (position(start) - pointer.x).abs() >= 5.0
         {
             let (from, to) = zoom_window(start, end);
             let to = to.min(query.to);
@@ -611,49 +909,105 @@ fn plot(
     }
     if let Some(pointer) = response.hover_pos().filter(|p| area.contains(*p)) {
         let timestamp = timestamp_at(pointer.x).min(query.to - 1);
-        let bucket = timestamp.div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS;
-        let crosshair_x = position(bucket, 0.0).x;
-        painter.line_segment(
-            [
-                egui::pos2(crosshair_x, area.top()),
-                egui::pos2(crosshair_x, area.bottom()),
-            ],
-            egui::Stroke::new(0.8, MUTED),
-        );
-        response.on_hover_ui(|ui| {
-            ui.strong(format!(
-                "Интервал {} — {}",
-                time(bucket, "%d.%m.%Y %H:%M:%S"),
-                time(bucket + BUCKET_SECONDS, "%H:%M:%S %Z")
-            ));
-            for line in lines {
-                let metric = line.metric;
-                let point = hovered_point(line.points, timestamp);
-                ui.colored_label(
-                    line.color,
-                    format!(
-                        "{}: {}",
-                        line.name,
-                        point
-                            .and_then(|p| metric.value(p))
-                            .map_or_else(|| "— нет измерения".into(), |v| metric.format(v))
-                    ),
-                );
-                if let Some(p) = point {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Наблюдалось {:.1} с из 30 с",
-                            metric.observed(p)
-                        ))
-                        .small()
-                        .color(MUTED),
-                    );
-                }
+        let wheel = ui.input_mut(|i| {
+            let delta = i
+                .events
+                .iter()
+                .filter_map(|e| {
+                    if let egui::Event::MouseWheel { delta, .. } = e {
+                        Some(delta.y)
+                    } else {
+                        None
+                    }
+                })
+                .sum::<f32>();
+            if delta != 0. {
+                i.smooth_scroll_delta.y = 0.;
             }
+            delta
         });
-        return Some(bucket);
+        if wheel != 0. {
+            let size = ((span / 30. * if wheel > 0. { 0.5 } else { 2. }).round() as i64 * 30)
+                .clamp(60, 604800);
+            let now = chrono::Utc::now().timestamp().div_euclid(30) * 30;
+            let end = (timestamp
+                + ((query.to - timestamp) as f64 * size as f64 / span).round() as i64
+                + 15)
+                .div_euclid(30)
+                * 30;
+            if size != span as i64 {
+                *zoom = Some((end.min(now) - size, end.min(now)));
+            }
+        }
+        return Some(timestamp);
     }
     None
+}
+
+type PlotRun<'a> = (&'a ChartLine<'a>, bool, Vec<(i64, i64, f64)>);
+fn plot_hint(
+    response: egui::Response,
+    pointer: egui::Pos2,
+    runs: &[PlotRun<'_>],
+    opts: &ChartOptions,
+    position: impl Fn(i64, f64) -> egui::Pos2,
+    timestamp: i64,
+) -> Option<i64> {
+    let bucket = timestamp.div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS;
+    response.on_hover_ui(|ui| {
+        ui.strong(format!(
+            "Интервал {} — {}",
+            time(bucket, "%d.%m.%Y %H:%M:%S"),
+            time(bucket + BUCKET_SECONDS, "%H:%M:%S %Z")
+        ));
+        let mut hits = Vec::new();
+        for (line, peak, run) in runs {
+            let i = run.partition_point(|v| v.1 <= timestamp);
+            if let Some(&(t, end, v)) = run.get(i).filter(|v| v.0 <= timestamp) {
+                hits.push(((position(t, v).y - pointer.y).abs(), line, peak, t, end, v));
+            }
+        }
+        if opts.nearest {
+            hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+            hits.truncate(1);
+        }
+        if hits.is_empty() {
+            ui.weak("Нет измерений");
+        }
+        for (_, line, peak, t, end, v) in hits {
+            let metric = line.metric;
+            let point = hovered_point(line.points, timestamp);
+            ui.colored_label(
+                line.color,
+                format!(
+                    "{} · {}–{} · {}: {}",
+                    line.name,
+                    time(t, "%H:%M:%S"),
+                    time(end, "%H:%M:%S"),
+                    if opts.volume {
+                        "объём"
+                    } else if *peak {
+                        "пик"
+                    } else if opts.smoothing > 1 {
+                        "сглажено"
+                    } else {
+                        "среднее"
+                    },
+                    opts.axis_label(metric, v)
+                ),
+            );
+            if let Some(p) = point
+                && metric.observed(p) < 29.99
+            {
+                ui.label(
+                    egui::RichText::new(format!("Наблюдалось {:.1} с из 30 с", metric.observed(p)))
+                        .small()
+                        .color(MUTED),
+                );
+            }
+        }
+    });
+    Some(bucket)
 }
 
 fn extra_metrics(
@@ -691,6 +1045,7 @@ mod tests {
             from: 0,
             to: 900,
             application_ids: vec![],
+            cpu_leaders: false,
         };
         history.accept_view(Arc::new(HistoryView {
             request_id: 1,
@@ -705,6 +1060,7 @@ mod tests {
             from: 30,
             to: 930,
             application_ids: vec![],
+            cpu_leaders: false,
         };
         history.accept_view(Arc::new(HistoryView {
             request_id: 1,
@@ -760,11 +1116,45 @@ mod tests {
         }
     }
     #[test]
-    fn compact_comparison_keeps_all_four_remove_controls_in_view() {
+    fn zooming_past_an_app_lifetime_preserves_removable_choices() {
+        let ctx = egui::Context::default();
+        let mut history = HistoryUi {
+            compare: vec![1, 2],
+            ..Default::default()
+        };
+        let mut data = HistoryData {
+            applications: (1..=2)
+                .map(|id| ApplicationSummary {
+                    id,
+                    name: format!("app{id}"),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for count in [2, 1] {
+            data.applications.truncate(count);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                history.workspace(ui, &data, HistoryMode::Compare)
+            });
+            output.textures_delta.clear();
+            assert_eq!(history.compare, [1, 2]);
+            assert_eq!(
+                output
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="×"))
+                    .count(),
+                2
+            );
+        }
+    }
+    #[test]
+    fn compact_comparison_keeps_all_eight_remove_controls_in_view() {
         let ctx = egui::Context::default();
         super::super::configure(&ctx);
         let data = HistoryData {
-            applications: (1..=4)
+            applications: (1..=8)
                 .map(|id| ApplicationSummary {
                     id,
                     name: format!("very-long-application-name-number-{id}.exe"),
@@ -774,11 +1164,11 @@ mod tests {
             ..Default::default()
         };
         let mut history = HistoryUi {
-            compare: vec![1, 2, 3, 4],
+            compare: (1..=8).collect(),
             query: HistoryQuery {
                 from: 0,
                 to: 900,
-                application_ids: vec![1, 2, 3, 4],
+                application_ids: (1..=8).collect(),
                 ..Default::default()
             },
             ..Default::default()
@@ -797,7 +1187,7 @@ mod tests {
         let visible = output.shapes.iter().filter(|s| matches!(&s.shape,
             egui::Shape::Text(t) if t.galley.text() == "×" && s.clip_rect.contains(t.pos + t.galley.size())
         )).count();
-        assert_eq!(visible, 4);
+        assert_eq!(visible, 8);
         assert!(output.shapes.iter().any(|s| matches!(&s.shape,
             egui::Shape::Text(t) if t.galley.text() == "Сравнить" && s.clip_rect.contains(t.pos + t.galley.size())
         )));
@@ -806,7 +1196,7 @@ mod tests {
     fn comparison_checkboxes_stay_in_place_and_allow_replacement_at_limit() {
         let ctx = egui::Context::default();
         let data = HistoryData {
-            applications: (1..=5)
+            applications: (1..=9)
                 .map(|id| ApplicationSummary {
                     id,
                     name: format!("test-app-{id}"),
@@ -840,21 +1230,25 @@ mod tests {
                     }
                     _ => None,
                 })
-                .take(5)
+                .take(9)
                 .collect();
             (positions, history.compare.clone())
         };
         frame(vec![]);
         let (positions, _) = frame(vec![]);
-        assert_eq!(positions.len(), 5);
+        assert_eq!(positions.len(), 9);
         for (index, expected) in [
             (0, vec![1]),
             (1, vec![1, 2]),
             (2, vec![1, 2, 3]),
             (3, vec![1, 2, 3, 4]),
-            (4, vec![1, 2, 3, 4]),
-            (1, vec![1, 3, 4]),
-            (4, vec![1, 3, 4, 5]),
+            (4, vec![1, 2, 3, 4, 5]),
+            (5, vec![1, 2, 3, 4, 5, 6]),
+            (6, vec![1, 2, 3, 4, 5, 6, 7]),
+            (7, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            (8, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            (1, vec![1, 3, 4, 5, 6, 7, 8]),
+            (8, vec![1, 3, 4, 5, 6, 7, 8, 9]),
         ] {
             let pos = positions[index];
             let button = |pressed| egui::Event::PointerButton {
@@ -873,6 +1267,7 @@ mod tests {
     #[test]
     fn history_selection_reuses_list_but_blocks_previous_series_and_csv() {
         let mut intent = QueryIntent {
+            cpu_leaders: false,
             seconds: 900,
             end: None,
             mode: HistoryMode::Applications,
@@ -903,6 +1298,7 @@ mod tests {
     #[test]
     fn comparison_picker_stays_available_during_consecutive_selections() {
         let mut intent = QueryIntent {
+            cpu_leaders: false,
             seconds: 900,
             end: None,
             mode: HistoryMode::Compare,
@@ -929,6 +1325,7 @@ mod tests {
     #[test]
     fn changed_window_or_mode_discards_cached_data_and_rejects_old_results() {
         let initial = QueryIntent {
+            cpu_leaders: false,
             seconds: 900,
             end: None,
             mode: HistoryMode::Applications,
@@ -1029,6 +1426,19 @@ mod tests {
         assert_eq!(history.query.request_id, 1);
     }
     #[test]
+    fn dense_plot_preserves_extrema_order_and_pixel_boundaries() {
+        let mut points: Vec<_> = [5., 8., 6., 3., 4., 4., 1., 9., 7., 2.]
+            .into_iter()
+            .enumerate()
+            .map(|(x, y)| egui::pos2(x as f32 / 5., y))
+            .collect();
+        screen_points(&mut points);
+        assert_eq!(
+            points.iter().map(|p| p.y).collect::<Vec<_>>(),
+            [5., 8., 3., 4., 4., 1., 9., 2.]
+        );
+    }
+    #[test]
     fn graph_drag_selects_time_from_press_origin_and_waits_for_release() {
         let context = egui::Context::default();
         let mut zoom = None;
@@ -1048,7 +1458,15 @@ mod tests {
             };
             let mut output = context.run_ui(input, |root_ui| {
                 egui::CentralPanel::default().show(root_ui, |ui| {
-                    plot(ui, "CPU", &[], Metric::Cpu, &query, &mut zoom, 150.0);
+                    plot(
+                        ui,
+                        &ChartOptions::default(),
+                        &[],
+                        Metric::Cpu,
+                        &query,
+                        &mut zoom,
+                        150.0,
+                    );
                 });
             });
             output.textures_delta.clear();
@@ -1081,6 +1499,26 @@ mod tests {
         assert!(to - from > 250 && to - from < 400);
         assert_eq!(from % BUCKET_SECONDS, 0);
         assert_eq!(to % BUCKET_SECONDS, 0);
+        let previous = Some((from, to));
+        frame(vec![
+            egui::Event::PointerMoved(press),
+            egui::Event::PointerButton {
+                pos: press,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(frame(vec![egui::Event::PointerMoved(release)]), previous);
+        let (from, to) = frame(vec![egui::Event::PointerButton {
+            pos: release,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }])
+        .expect("secondary drag must pan on release");
+        assert_eq!(to - from, 900);
+        assert!((-360..=-300).contains(&from));
     }
     #[test]
     fn short_zoom_axis_labels_include_seconds() {
@@ -1108,8 +1546,61 @@ mod tests {
         assert_eq!(zoom_window(185, 65), zoom_window(65, 185));
         assert_eq!(zoom_window(65, 185), (60, 210));
         assert_eq!(zoom_window(95, 96), (90, 150));
-        let (from, to) = zoom_window(0, 100_000);
-        assert_eq!(to - from, 24 * 3600);
+        assert_eq!(zoom_window(0, 100_000), (0, 100_020));
+        assert_eq!(zoom_window(0, 800_000), (0, 604_800));
+    }
+    #[test]
+    fn step_volume_counts_only_measured_seconds_and_never_smooths() {
+        let points: Vec<_> = [(0, 30.), (30, 30.), (60, 4.)]
+            .into_iter()
+            .map(|(timestamp, network_observed_secs)| HistoryPoint {
+                timestamp,
+                network_observed_secs,
+                down_bps: Some(5.),
+                up_bps: Some(2.),
+                ..Default::default()
+            })
+            .collect();
+        let opts = ChartOptions {
+            step: 2,
+            volume: true,
+            smoothing: 3,
+            ..Default::default()
+        };
+        let volumes: Vec<_> = graph_runs(&points, Metric::Traffic, false, true)
+            .iter()
+            .flat_map(|run| reduce_run(run, opts, false, 0))
+            .collect();
+        assert_eq!(volumes, [(0, 60, 420.), (60, 90, 28.)]);
+    }
+    #[test]
+    fn step_and_smoothing_preserve_peaks_and_stop_at_gaps() {
+        let points: Vec<_> = [(0, 10.), (30, 20.), (60, 30.), (150, 5.)]
+            .into_iter()
+            .map(|(timestamp, value)| HistoryPoint {
+                timestamp,
+                cpu_avg: Some(value),
+                cpu_peak: Some(value + 2.),
+                cpu_observed_secs: 30.,
+                ..Default::default()
+            })
+            .collect();
+        let opts = ChartOptions {
+            step: 1,
+            smoothing: 2,
+            ..Default::default()
+        };
+        let reduced = |peak| {
+            traces(&points, Metric::Cpu, peak)
+                .iter()
+                .flat_map(|run| reduce_run(run, opts, peak, 0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            reduced(false),
+            [(0, 60, 15.), (60, 90, 20.), (150, 180, 5.)]
+        );
+        assert_eq!(reduced(true), [(0, 60, 22.), (60, 90, 32.), (150, 180, 7.)]);
     }
     #[test]
     fn percent_axes_remain_zero_to_full_machine_capacity() {

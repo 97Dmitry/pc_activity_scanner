@@ -31,34 +31,21 @@ impl ActivityApp {
             .id_salt(("settings", self.settings_page, editing))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let home = self.settings_page == SettingsPage::General;
-                if !home
+                if editing
                     && (ui
-                        .button(if editing {
-                            "‹  Уведомления"
-                        } else {
-                            "‹  Настройки"
-                        })
+                        .button("‹  Уведомления")
                         .clicked()
                         || ui
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
                 {
                     self.confirm_clear_history = false;
-                    if editing {
-                        self.notification_editor = Default::default();
-                    } else {
-                        self.settings_page = SettingsPage::General;
-                    }
+                    self.notification_editor = Default::default();
                     return;
                 }
                 ui.horizontal(|ui| {
-                    let title = match self.settings_page {
-                        SettingsPage::General => "Настройки",
-                        SettingsPage::Notifications => self.notification_editor.title(),
-                        SettingsPage::Storage => "Хранение истории",
-                    };
+                    let title = if editing{self.notification_editor.title()}else{"Настройки"};
                     ui.label(RichText::new(title).size(30.).strong());
-                    if home {
+                    if !editing {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Диагностика").clicked() {
                                 self.diagnostics_open = true;
@@ -67,7 +54,30 @@ impl ActivityApp {
                         });
                     }
                 });
+                if !editing{
+                    ui.add_space(12.);
+                    ui.horizontal_wrapped(|ui|{
+                        for (page,title) in [
+                            (SettingsPage::General,"Основные"),
+                            #[cfg(target_os="windows")]
+                            (SettingsPage::Startup,"Автозапуск"),
+                            (SettingsPage::Storage,"История"),
+                            (SettingsPage::Traffic,"Трафик"),
+                            (SettingsPage::Notifications,"Уведомления"),
+                        ]{
+                            if ui.selectable_value(&mut self.settings_page,page,title).changed(){self.confirm_clear_history=false;}
+                        }
+                    });
+                    ui.separator();
+                }
                 match self.settings_page {
+                    #[cfg(target_os="windows")]
+                    SettingsPage::Startup=>ui::section(ui,"Автозапуск",|ui|self.startup_settings(ui)),
+                    SettingsPage::Traffic=>ui::section(ui,"Трафик по приложениям",|ui|{
+                        ui.weak("Сетевые адаптеры измеряются отдельно от приложений. Сбор по процессам требует подтверждения прав.");
+                        self.network_controls(ui,false);
+                        if self.settings.network_enabled()&&ui.button("Выключить сбор по приложениям").clicked(){self.set_network(false);}
+                    }),
                     SettingsPage::General => self.general_settings(ui),
                     SettingsPage::Notifications => self.notification_settings(ui),
                     SettingsPage::Storage => self.storage_settings(ui),
@@ -77,13 +87,23 @@ impl ActivityApp {
 
     fn general_settings(&mut self, ui: &mut Ui) {
         ui.weak("Изменения сохраняются автоматически.");
-        ui::section(ui, "Окно и запуск", |ui| {
-            #[cfg(target_os = "windows")]
-            {
-                self.startup_settings(ui);
-                ui.separator();
-            }
+        ui::section(ui, "Окно", |ui| {
             let tray = self.tray.is_some();
+            if ui
+                .add_enabled_ui(tray, |ui| {
+                    ui::toggle(
+                        ui,
+                        &mut self.settings.start_hidden,
+                        "Запускать свёрнутым",
+                        "Если трей недоступен, окно откроется как обычно.",
+                    )
+                })
+                .inner
+                .changed()
+            {
+                self.save_settings();
+            }
+            ui.separator();
             if ui
                 .add_enabled_ui(tray, |ui| {
                     ui::toggle(
@@ -120,48 +140,13 @@ impl ActivityApp {
                 self.save_settings();
             }
             ui.separator();
-            let mut enabled = self.settings.network_enabled();
-            let hint = if enabled {
-                "Сколько данных передаёт каждый процесс."
-            } else {
-                "Для сбора по процессам нужно подтвердить права."
-            };
-            if ui::toggle(ui, &mut enabled, "Трафик по приложениям", hint).changed()
-            {
-                self.set_network(enabled);
-            }
-        });
-        ui::section(ui, "История и события", |ui| {
-            let history = if self.settings.history_enabled {
-                format!("{} дн.", self.settings.history_retention_days)
-            } else {
-                "Запись выкл.".into()
-            };
             if ui::link_row(
                 ui,
-                "Хранение истории",
-                "Запись, срок хранения и удаление данных.",
-                &history,
+                "Как настроить графики",
+                "Откройте график и нажмите «Настроить график».",
+                "К истории",
             ) {
-                self.settings_page = SettingsPage::Storage;
-            }
-            ui.separator();
-            let alerts = &self.settings.alerts;
-            let status = if alerts.enabled {
-                format!(
-                    "Активно: {}",
-                    alerts.rules.iter().filter(|r| r.enabled).count()
-                )
-            } else {
-                "Выключены".into()
-            };
-            if ui::link_row(
-                ui,
-                "Уведомления",
-                "Когда и где предупреждать о нагрузке.",
-                &status,
-            ) {
-                self.settings_page = SettingsPage::Notifications;
+                self.screen = Screen::History;
             }
         });
     }

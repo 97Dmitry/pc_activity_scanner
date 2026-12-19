@@ -21,6 +21,27 @@ pub const COLORS: [Color32; 4] = [
     RAM,
 ];
 
+/// Fit numerical columns without wrapping; long names keep their full hover text.
+fn cell(ui: &egui::Ui, rect: egui::Rect, text: &str, right: bool, size: f32, color: Color32) {
+    let p = ui.painter_at(rect);
+    let mut font = egui::FontId::proportional(size);
+    let mut galley = p.layout_no_wrap(text.into(), font.clone(), color);
+    if galley.size().x > rect.width() {
+        font.size = (size * rect.width() / galley.size().x).max(11.);
+        galley = p.layout_no_wrap(text.into(), font, color);
+    }
+    let x = if right {
+        rect.right() - galley.size().x
+    } else {
+        rect.left()
+    };
+    p.galley(
+        egui::pos2(x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        color,
+    );
+}
+
 pub fn card() -> egui::Frame {
     egui::Frame::new()
         .fill(PANEL)
@@ -41,29 +62,19 @@ pub fn choice(ui: &mut egui::Ui, active: bool, label: &str) -> egui::Response {
 pub fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     let wide = ui.available_width() > 940.;
     ui.add_space(if wide { 25. } else { 11. });
-    ui.horizontal_top(|ui| {
-        let width = ui.available_width() * 0.24;
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, 48.),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_min_width(width);
-                ui.add_space(12.);
-                ui.label(
-                    egui::RichText::new(title)
-                        .size(if wide { 20. } else { 18. })
-                        .strong(),
-                );
-            },
-        );
-        ui.vertical(|ui| {
-            card()
-                .inner_margin(egui::Margin::symmetric(if wide { 24 } else { 17 }, 9))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    body(ui);
-                })
-        });
+    ui.label(
+        egui::RichText::new(title)
+            .size(if wide { 20. } else { 18. })
+            .strong(),
+    );
+    ui.add_space(6.);
+    ui.vertical(|ui| {
+        card()
+            .inner_margin(egui::Margin::symmetric(if wide { 24 } else { 17 }, 9))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                body(ui);
+            })
     });
 }
 

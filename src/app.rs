@@ -51,6 +51,9 @@ fn reconcile_startup(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum SettingsPage {
     General,
+    #[cfg(target_os = "windows")]
+    Startup,
+    Traffic,
     Storage,
     Notifications,
 }
@@ -90,7 +93,8 @@ pub struct ActivityApp {
     exit_requested_at: Option<Instant>,
     paused: bool,
     selected_process: Option<ProcessIdentity>,
-    detailed_metrics: bool,
+    columns: [bool; 20],
+    hide_on_start: bool,
     feedback: String,
     process_export: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     last_action_error: Option<String>,
@@ -149,6 +153,7 @@ impl ActivityApp {
             controller
         };
         Self {
+            hide_on_start: settings.start_hidden && tray.is_some(),
             #[cfg(target_os = "windows")]
             startup,
             #[cfg(target_os = "windows")]
@@ -159,6 +164,11 @@ impl ActivityApp {
             startup_error: None,
             #[cfg(target_os = "windows")]
             startup_apply_requested: false,
+            history_ui: {
+                let mut history = HistoryUi::default();
+                history.charts = settings.charts;
+                history
+            },
             settings,
             settings_page: SettingsPage::General,
             notification_editor: Default::default(),
@@ -173,7 +183,6 @@ impl ActivityApp {
             screen: Screen::Overview,
             collector,
             history_service,
-            history_ui: HistoryUi::default(),
             confirm_clear_history: false,
             network,
             tray,
@@ -183,7 +192,7 @@ impl ActivityApp {
             exit_requested_at: None,
             paused: false,
             selected_process: None,
-            detailed_metrics: false,
+            columns: ui::table::default_columns(),
             feedback,
             process_export: None,
             last_action_error: None,
@@ -209,6 +218,10 @@ impl ActivityApp {
             self.feedback =
                 "Не удалось передать настройки записи истории; повторите изменение".into();
         }
+        self.persist_settings();
+    }
+
+    fn persist_settings(&mut self) {
         if let Err(error) = self.settings.save() {
             self.last_action_error = Some(format!("Saving settings: {error}"));
             self.feedback = "Не удалось сохранить настройки. Проверьте доступ к папке настроек и повторите изменение.".into();
@@ -363,6 +376,12 @@ impl ActivityApp {
                         .item(ui, index, title, self.screen == *screen, compact)
                     {
                         self.screen = *screen;
+                        match screen {
+                            Screen::History => self.history_ui.landing(HistoryMode::Applications),
+                            Screen::Compare => self.history_ui.landing(HistoryMode::Compare),
+                            Screen::Temperatures => ui::temperatures::landing(ui.ctx()),
+                            _ => {}
+                        }
                     }
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -404,7 +423,7 @@ impl ActivityApp {
             });
         if matches!(
             self.screen,
-            Screen::History | Screen::Compare | Screen::Settings
+            Screen::History | Screen::Compare | Screen::Settings | Screen::Temperatures
         ) {
             return;
         }
@@ -531,7 +550,7 @@ impl ActivityApp {
     fn filters(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.add_sized(
-                [ui.available_width().min(390.), 34.],
+                [(ui.available_width() - 555.).clamp(205., 520.), 34.],
                 egui::TextEdit::singleline(&mut self.filters.query)
                     .hint_text("Поиск по имени, PID или пути"),
             );
@@ -551,33 +570,56 @@ impl ActivityApp {
                     self.filters.group_by_name = group;
                 }
             }
-        });
-        ui.collapsing("Фильтры и столбцы", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.filters.only_active, "Только активные");
-                ui.checkbox(&mut self.filters.only_network, "С трафиком");
-                if ui.button("Сбросить").clicked() {
-                    self.filters = Filters::default();
-                }
+            ui.menu_button("Фильтры", |ui| {
+                ui.set_width(348.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut self.filters.only_active, "Только активные");
+                    ui.checkbox(&mut self.filters.only_network, "С трафиком");
+                    if ui.button("Сбросить").clicked() {
+                        self.filters = Filters::default();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("CPU не менее");
+                    ui.add(
+                        egui::DragValue::new(&mut self.filters.minimum_cpu)
+                            .range(0.0..=100.0)
+                            .suffix(" %")
+                            .speed(0.5),
+                    );
+                    ui.add_space(10.0);
+                    ui.label("RAM не менее");
+                    ui.add(
+                        egui::DragValue::new(&mut self.filters.minimum_ram_mb)
+                            .range(0..=65536)
+                            .suffix(" МиБ")
+                            .speed(10),
+                    );
+                    ui.add_space(16.0);
+                });
             });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("CPU не менее");
-                ui.add(
-                    egui::DragValue::new(&mut self.filters.minimum_cpu)
-                        .range(0.0..=100.0)
-                        .suffix(" %")
-                        .speed(0.5),
-                );
-                ui.add_space(10.0);
-                ui.label("RAM не менее");
-                ui.add(
-                    egui::DragValue::new(&mut self.filters.minimum_ram_mb)
-                        .range(0..=65536)
-                        .suffix(" МиБ")
-                        .speed(10),
-                );
-                ui.add_space(16.0);
-                ui.checkbox(&mut self.detailed_metrics, "Подробные метрики");
+            ui.menu_button("Столбцы", |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Основные").clicked() {
+                        self.columns = ui::table::default_columns();
+                    }
+                    if ui.button("Все").clicked() {
+                        self.columns.fill(true);
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .max_height(290.)
+                    .show(ui, |ui| {
+                        for (i, (column, label)) in
+                            crate::model::SortColumn::ALL.iter().enumerate().skip(1)
+                        {
+                            ui.checkbox(&mut self.columns[i], *label);
+                            if !self.columns[i] && self.sort.column == *column {
+                                self.sort.column = crate::model::SortColumn::Name;
+                                self.sort.descending = false;
+                            }
+                        }
+                    });
             });
         });
         ui.add_space(6.0);
@@ -824,6 +866,7 @@ impl ActivityApp {
         if show_journal {
             self.alerts_open = true;
         }
+        let mut explore = None;
         egui::Window::new("События нагрузки").open(&mut self.alerts_open).default_width(760.0).default_height(420.0).show(ctx, |ui| {
             ui.small("Последние 100 событий текущего сеанса. Настройки правил — на вкладке «Настройки». Содержимое журнала не записывается в SQLite.");
             ui.label(&report.status);
@@ -836,10 +879,23 @@ impl ActivityApp {
                         ui.label(format!("Интервал {} — {} ({:.1} с)", local(event.started_at), local(event.ended_at), event.duration_secs));
                         ui.small(format!("Правило {}; порог {}",event.rule_index+1,event.metric.format(event.threshold)));
                         if let Some(process) = event.process { ui.label(format!("PID {}, запуск {}", process.pid, local(process.started_at as i64))); }
+                        if ui.button("История нагрузки в момент события").on_hover_text("Показать соседние интервалы. Температуры и журнал в историю не записываются.").clicked(){
+                            use crate::alerts::AlertMetric::*;
+                            let metric=match event.metric{
+                                Resident|ResidentGrowth|RamTemp|PrivateCommit=>1,
+                                Gpu|GpuTemp=>5,IoRead|DriveTemp=>6,IoWrite=>7,_=>0,
+                            };
+                            explore=Some((metric,event.ended_at));
+                        }
                     });
                 }
             });
         });
+        if let Some((metric, at)) = explore {
+            self.alerts_open = false;
+            self.screen = Screen::History;
+            self.history_ui.explore(metric, Some(at));
+        }
     }
 
     fn notification_settings(&mut self, ui: &mut egui::Ui) {
@@ -1061,7 +1117,7 @@ impl ActivityApp {
                     &rows,
                     &mut self.sort,
                     &mut self.selected_process,
-                    self.detailed_metrics,
+                    &self.columns,
                     &mut self.process_view,
                 );
             });
@@ -1071,6 +1127,9 @@ impl ActivityApp {
 
 impl eframe::App for ActivityApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if std::mem::take(&mut self.hide_on_start) {
+            self.hide_in_tray(ctx);
+        }
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F12)) {
             self.diagnostics_open = !self.diagnostics_open;
         }
@@ -1131,7 +1190,16 @@ impl eframe::App for ActivityApp {
                             if self.settings.should_offer_network_setup() {
                                 self.network_controls(ui, true);
                             }
-                            ui::dashboard::overview(ui, &snap, &self.history);
+                            match ui::dashboard::overview(ui, &snap, &self.history) {
+                                Some(ui::dashboard::Jump::History(m)) => {
+                                    self.history_ui.explore(m, None);
+                                    self.screen = Screen::History;
+                                }
+                                Some(ui::dashboard::Jump::Processes) => {
+                                    self.screen = Screen::Processes
+                                }
+                                None => {}
+                            }
                             ui::live_summary(ui, &snap);
                             if !self.settings.should_offer_network_setup() {
                                 self.network_controls(ui, true);
@@ -1153,6 +1221,10 @@ impl eframe::App for ActivityApp {
                     Screen::Settings => self.settings_screen(ui),
                 }
             });
+        if std::mem::take(&mut self.history_ui.save_charts) {
+            self.settings.charts = self.history_ui.charts;
+            self.persist_settings();
+        }
         self.connection_window(ui.ctx(), &snap);
         self.alert_windows(ui.ctx());
     }

@@ -36,6 +36,8 @@ This project is not declared production-ready until the following pass on actual
 - [ ] Toggle filters and name grouping while processes enter/exit; no crash or flickering.
 - [ ] Change polling 1/2/5 seconds; reload persisted settings after restart.
 - [ ] Close-to-tray ON: window hides and sampling continues; restore menu reopens; Quit terminates.
+- [ ] Start hidden with a tray; verify restore. Without a tray, the same saved
+  preference must open a visible window.
 - [ ] Close-to-tray OFF: window close exits the app; no invisible background process remains.
 - [ ] With either setting, double-click the tray icon to hide, then restore and
   focus. Check minimized restore, continued sampling, single click, right-click
@@ -51,20 +53,31 @@ This project is not declared production-ready until the following pass on actual
 - [ ] At 960×600 and larger, 14px axes/ticks remain readable; drag either direction to zoom (min60s), verify ranking/CSV share the range, then reset to15 minutes.
 - [ ] A fresh profile shows live resources and an honest empty history; points appear as recording proceeds.
 - [ ] Record for over a minute, exit normally, restart and verify stored points/applications remain.
+- [ ] Without selecting any rows, check the five synchronized history lanes
+  and application table. Compare opens with up to four CPU-time leaders.
+  Narrow the period and check the order, plotted series, bars and CSV against
+  that same interval. Test an interval without measured CPU and manual override.
 - [ ] 5/15/30-minute, 1/6/12/24-hour and weekly ranges and Earlier/Later/Now select the displayed window; exited apps remain inspectable.
 - [ ] Ranking identifies executables with equal names/different paths, and distinguishes CPU contribution from observed-time CPU average.
-- [ ] Select an app, inspect CPU/RAM/GPU/network plots, compare up to four apps, change metrics and search.
+- [ ] Select an app, inspect CPU/RAM/GPU/network/I/O plots, compare up to eight apps, change metrics and search.
+- [ ] Switch CPU/RAM contribution, mean and peak. Check directional and combined
+  traffic volume/rate; filtering must not change shares. Check zero totals.
+- [ ] Brush the overview, pan with secondary drag, wheel-zoom and undo. Verify
+  custom local ranges, event navigation and ranking/CSV boundaries.
+- [ ] Split, hide, solo and restore series. Add a second panel; change units,
+  limit, step, smoothing and colours. Restart and verify per-resource options.
+  Check volume with partial coverage and gaps; peaks and CSV stay unsmoothed.
 - [ ] At 960×600 and 1440×900 scroll a long app list to the end. Search and
   sorting stay visible, filtering resets the scroll without clearing selections.
   Remove a filtered-out app from the footer. Ctrl+F focuses search. Compare
   requires two apps. Back from the chart restores selection, scroll and filters.
-- [ ] Settings opens on General. Check separate history and notification pages.
+- [ ] Settings opens on General. Check startup (Windows), history, traffic and notification tabs.
   Disabled alerts hide conditions. Edit or add one condition, cancel, then
   reopen and save; verify only saved values reach the collector after restart.
-- [ ] Check four apps consecutively without reopening the picker. Verify rows
-  stay in place during loading, a fifth is disabled, and unchecking one allows
+- [ ] Check eight apps consecutively without reopening the picker. Verify rows
+  stay in place during loading, a ninth is disabled, and unchecking one allows
   a replacement. Verify the chart and CSV reflect the final selection.
-- [ ] Hover reports actual bucket times/values; CPU/GPU axis stays 0–100; offline, unknown and partial intervals are not bridged.
+- [ ] Hover reports actual bucket times/values; default CPU/GPU axis stays 0–100; offline, unknown and partial intervals are not bridged.
 - [ ] Pause/resume (including rapid toggles), hidden window and Settings do not misattribute or interrupt intended recording.
 - [ ] Disable recording, browse existing history, set 1/3/7-day retention, and confirm clear; cancel preserves data.
 - [ ] Export a historical result; query timestamps, coverage, unknown blanks, spreadsheet text protection and distinct filenames are correct.
@@ -173,9 +186,13 @@ This project is not declared production-ready until the following pass on actual
 
 ## Extended resources / stage 7
 
-- [ ] On «Датчики» at 960×600, expand all four primary groups independently,
-  scroll details and verify summaries stay visible, even with no sensors.
-  Compare the hottest temperature in each group with its channels. Verify
+- [ ] On «Датчики» at 960×600, check all four primary groups without clicks,
+  one bar per logical CPU (16 visible) and independent scrolling on both sides.
+- [ ] Collapse CPU and storage using their headers. Check that CPU bars,
+  frequencies, thermal events and drive activity disappear. Switch tabs,
+  return and expand each group independently. Restart with all groups open.
+- [ ] In «Сравнить датчики» add/remove lines, switch units and lose a channel.
+  Verify
   min/mean/max and trends reset after loss and roll over after 60 samples.
 - [ ] Compare WDDM, AMD PMLog, PDH frequency and PhysicalDrive readings with
   available hardware; check Linux hwmon units and cpufreq. Verify °C alerts

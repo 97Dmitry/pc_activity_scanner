@@ -183,7 +183,20 @@ impl Aggregator {
             return overlapping;
         }
         self.high_water = Some(end);
+        // Sum the measured applications at each tick, never their independent peaks.
+        let mut extra = Measurements::default();
+        for kind in [MetricKind::IoRead, MetricKind::IoWrite] {
+            if let Some(rate) = groups
+                .values()
+                .filter_map(|app| app.extra.get(&kind).copied())
+                .reduce(|a, b| a + b)
+            {
+                extra.insert(kind, rate);
+            }
+        }
         let system = Observation {
+            extra,
+            gpu: sample.updated_at.and_then(|t| sample.thermal.gpu_load(t)),
             cpu: sample
                 .cpu_pct
                 .is_finite()
@@ -362,6 +375,8 @@ mod tests {
         unknown.lifetime = Some(201);
         a.record(&sample(5, 1.0, vec![row, unknown]));
         let buckets = a.take();
+        let io = &buckets[0].system.extra[&MetricKind::IoRead];
+        assert_eq!((io.seconds, io.sum, io.peak), (3., 40., 20.));
         let m = &buckets[0]
             .applications
             .values()

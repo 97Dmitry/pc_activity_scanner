@@ -1,9 +1,11 @@
 //! Full-page history and comparison charts.
 use super::*;
-use crate::ui::{self, COLORS, LINE};
+use crate::ui::{self, LINE};
 use egui::{Align, Button, Layout, RichText, ScrollArea, Ui, vec2};
 
+mod chart;
 mod picker;
+mod summary;
 pub(super) use picker::Picker;
 fn pct(value: Option<f64>) -> String {
     ui::format_pct(value.map(|v| v as f32))
@@ -11,21 +13,170 @@ fn pct(value: Option<f64>) -> String {
 
 fn share(app: &ApplicationSummary, total: f64) -> Option<f64> {
     app.cpu_seconds
-        .map(|v| if total > 0. { v / total * 100. } else { 0. })
+        .filter(|_| total > 0.)
+        .map(|v| v / total * 100.)
+}
+
+fn tab(ui: &mut Ui, label: &str, active: bool) -> bool {
+    let response = ui.add(
+        Button::new(
+            RichText::new(label)
+                .size(15.)
+                .color(if active { ACCENT } else { MUTED }),
+        )
+        .frame(false),
+    );
+    if active {
+        ui.painter().hline(
+            response.rect.x_range(),
+            response.rect.bottom(),
+            (2., ACCENT),
+        );
+    }
+    response.clicked()
+}
+
+const LOCAL_TIME: &str = "%d.%m.%Y %H:%M:%S";
+
+fn parse_range(fields: &[String; 2], now: i64) -> Result<(i64, i64), &'static str> {
+    let parse = |s: &str| {
+        chrono::NaiveDateTime::parse_from_str(s.trim(), LOCAL_TIME)
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(s.trim(), "%d.%m.%Y %H:%M"))
+            .ok()?
+            .and_local_timezone(Local)
+            .single()
+            .map(|dt| dt.timestamp())
+    };
+    let (Some(from), Some(to)) = (parse(&fields[0]), parse(&fields[1])) else {
+        return Err("Проверьте формат и однозначность местного времени.");
+    };
+    if from.rem_euclid(30) != 0 || to.rem_euclid(30) != 0 {
+        return Err("Секунды должны быть 00 или 30.");
+    }
+    if !(60..=604800).contains(&(to - from)) {
+        return Err("Выберите от одной минуты до семи суток.");
+    }
+    if to > now {
+        return Err("Конец периода не может быть в будущем.");
+    }
+    Ok((from, to))
 }
 
 impl HistoryUi {
+    fn edit_range(&mut self, ctx: &egui::Context) {
+        let Some(mut fields) = self.range_edit.take() else {
+            return;
+        };
+        let dialog = egui::Modal::new(egui::Id::unique("local-history-range"))
+            .frame(ui::card())
+            .show(ctx, |ui| {
+                ui.set_width(370.);
+                ui.heading("Свой период");
+                ui.weak("Местное время · ДД.ММ.ГГГГ ЧЧ:ММ:СС");
+                for (name, field) in ["Начало", "Конец"].into_iter().zip(&mut fields) {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([85., 30.], egui::Label::new(name).halign(Align::Min));
+                        ui.text_edit_singleline(field);
+                    });
+                }
+                let result = parse_range(&fields, chrono::Utc::now().timestamp());
+                if let Err(reason) = result {
+                    ui.colored_label(RAM, reason);
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(result.is_ok(), Button::new("Применить"))
+                        .clicked()
+                        && let Ok((from, to)) = result
+                    {
+                        self.remember_window();
+                        self.end = Some(to);
+                        self.seconds = to - from;
+                        ui.close();
+                    }
+                    if ui.button("Отмена").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+        if !dialog.should_close() {
+            self.range_edit = Some(fields);
+        }
+    }
+
     pub(super) fn toolbar(&mut self, ui: &mut Ui, comparing: bool) {
-        const PERIODS: [(i64, &str); 8] = [
-            (300, "5 минут"),
-            (900, "15 минут"),
-            (1800, "30 минут"),
-            (3600, "1 час"),
-            (21600, "6 часов"),
-            (43200, "12 часов"),
-            (86400, "Сутки"),
-            (604800, "Неделя"),
-        ];
+        let index = usize::from(comparing);
+        if !self.manual[index] || (comparing && self.show_chart[1] && !self.detailed_comparison) {
+            let custom = self.manual[index];
+            ui.horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = 35.;
+                ui.label(
+                    RichText::new(if comparing {
+                        "Сравнение"
+                    } else {
+                        "История"
+                    })
+                    .strong()
+                    .size(if ui.available_width() < 940. {
+                        24.
+                    } else {
+                        29.
+                    }),
+                );
+                self.period_menu(ui);
+                if self.end.is_some() && ui.button("Сейчас").clicked() {
+                    self.end = None;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if custom {
+                        if ui.button("Автоподбор").clicked() {
+                            self.manual[1] = false;
+                            self.show_chart[1] = false;
+                        }
+                        if ui.button("Изменить список").clicked() {
+                            self.show_chart[1] = false;
+                        }
+                        if ui.button("Графики").clicked() {
+                            self.detailed_comparison = true;
+                        }
+                    } else {
+                        if !comparing {
+                            if !self.undo.is_empty() && ui.button("Вернуть период").clicked()
+                            {
+                                (self.seconds, self.end) = self.undo.pop().unwrap();
+                            }
+                            if ui.button("Выбрать интервал").clicked() {
+                                self.open_range();
+                            }
+                        }
+                        if ui
+                            .button(if comparing {
+                                "Выбрать приложения"
+                            } else {
+                                "Разбор по ресурсам"
+                            })
+                            .clicked()
+                        {
+                            self.manual[index] = true;
+                        }
+                    }
+                });
+            });
+            self.edit_range(ui.ctx());
+            return;
+        }
+        self.analysis_toolbar(ui, comparing);
+    }
+
+    fn open_range(&mut self) {
+        let (from, to) = bucket_window(
+            self.end.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+            self.seconds,
+        );
+        self.range_edit = Some([time(from, LOCAL_TIME), time(to, LOCAL_TIME)]);
+    }
+
+    fn analysis_toolbar(&mut self, ui: &mut Ui, comparing: bool) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().interact_size.y = 34.;
             let title = match (comparing, self.show_chart[usize::from(comparing)]) {
@@ -41,7 +192,7 @@ impl HistoryUi {
                         .map_or("Приложение", |a| &a.name),
                 },
             };
-            let width = ui.available_width() - 334.;
+            let width = ui.available_width() - 345. - if self.undo.is_empty() { 0. } else { 100. };
             ui.allocate_ui_with_layout(
                 vec2(width, 42.),
                 Layout::left_to_right(Align::Center),
@@ -51,32 +202,21 @@ impl HistoryUi {
                         .on_hover_text(title);
                 },
             );
+            if !self.undo.is_empty()
+                && ui
+                    .button("Отменить")
+                    .on_hover_text("Вернуть предыдущий интервал")
+                    .clicked()
+                && let Some((seconds, end)) = self.undo.pop()
+            {
+                self.seconds = seconds;
+                self.end = end;
+            }
             if ui.button("‹").on_hover_text("Предыдущий период").clicked() {
                 self.end =
                     Some(self.end.unwrap_or_else(|| chrono::Utc::now().timestamp()) - self.seconds);
             }
-            egui::ComboBox::from_id_salt("history-period")
-                .width(138.)
-                .selected_text(
-                    PERIODS
-                        .iter()
-                        .find(|(s, _)| *s == self.seconds)
-                        .map_or_else(
-                            || duration(self.seconds as f64),
-                            |(_, label)| label.to_string(),
-                        ),
-                )
-                .show_ui(ui, |ui| {
-                    for (seconds, label) in PERIODS {
-                        ui.selectable_value(&mut self.seconds, seconds, label);
-                    }
-                    ui.separator();
-                    if ui.button("Сбросить: последние 15 минут").clicked() {
-                        self.end = None;
-                        self.seconds = 900;
-                        ui.close();
-                    }
-                });
+            self.period_menu(ui);
             if ui
                 .add_enabled(self.end.is_some(), Button::new("›"))
                 .on_hover_text("Следующий период")
@@ -90,6 +230,47 @@ impl HistoryUi {
                 self.end = None;
             }
         });
+        self.edit_range(ui.ctx());
+    }
+
+    fn period_menu(&mut self, ui: &mut Ui) {
+        const PERIODS: [(i64, &str); 8] = [
+            (300, "5 минут"),
+            (900, "15 минут"),
+            (1800, "30 минут"),
+            (3600, "1 час"),
+            (21600, "6 часов"),
+            (43200, "12 часов"),
+            (86400, "Сутки"),
+            (604800, "Неделя"),
+        ];
+        egui::ComboBox::from_id_salt("history-period")
+            .width(138.)
+            .selected_text(
+                PERIODS
+                    .iter()
+                    .find(|(s, _)| *s == self.seconds)
+                    .map_or_else(
+                        || duration(self.seconds as f64),
+                        |(_, label)| label.to_string(),
+                    ),
+            )
+            .show_ui(ui, |ui| {
+                for (seconds, label) in PERIODS {
+                    ui.selectable_value(&mut self.seconds, seconds, label);
+                }
+                ui.separator();
+                if ui.button("Свой период…").clicked() {
+                    self.open_range();
+                    ui.close();
+                }
+                if ui.button("Сбросить: последний час").clicked() {
+                    self.end = None;
+                    self.seconds = 3600;
+                    self.undo.clear();
+                    ui.close();
+                }
+            });
     }
 
     pub(super) fn series_ready(&self, mode: HistoryMode) -> bool {
@@ -97,30 +278,37 @@ impl HistoryUi {
             HistoryMode::Applications => {
                 self.query.application_ids.iter().copied().eq(self.selected)
             }
-            HistoryMode::Compare => self.query.application_ids == self.compare,
+            HistoryMode::Compare if !self.manual[1] => self.query.cpu_leaders,
+            HistoryMode::Compare => {
+                !self.query.cpu_leaders && self.query.application_ids == self.compare
+            }
         }
     }
 
     pub(super) fn workspace(&mut self, ui: &mut Ui, data: &HistoryData, mode: HistoryMode) {
         let comparing = mode == HistoryMode::Compare;
         let total = data.applications.iter().filter_map(|a| a.cpu_seconds).sum();
-        if comparing {
-            let count = self.compare.len();
-            self.compare
-                .retain(|id| data.applications.iter().any(|app| app.id == *id));
-            if count != self.compare.len() {
-                self.feedback =
-                    Some("Приложения без данных за период исключены из сравнения.".into());
-                self.invalidate();
-                ui.ctx().request_repaint();
-            }
-        }
         let index = usize::from(comparing);
         if comparing && self.compare.len() < 2 {
             self.show_chart[index] = false;
         }
         if !self.show_chart[index] {
-            self.picker(ui, data, comparing, total);
+            self.picker(ui, data, comparing);
+            if comparing {
+                self.compare_labels.retain(|a| self.compare.contains(&a.id));
+                for &id in &self.compare {
+                    if !self.compare_labels.iter().any(|a| a.id == id)
+                        && let Some(a) = data.applications.iter().find(|a| a.id == id)
+                    {
+                        self.compare_labels.push(ApplicationSummary {
+                            id,
+                            name: a.name.clone(),
+                            executable: a.executable.clone(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
             return;
         }
         ScrollArea::new([self.details, true])
@@ -141,9 +329,20 @@ impl HistoryUi {
         } else {
             self.selected.as_slice()
         };
+        let missing: Vec<_> = self
+            .compare_labels
+            .iter()
+            .filter(|label| comparing && !data.applications.iter().any(|a| a.id == label.id))
+            .cloned()
+            .collect();
         let apps: Vec<_> = ids
             .iter()
-            .filter_map(|id| data.applications.iter().find(|a| a.id == *id))
+            .filter_map(|id| {
+                data.applications
+                    .iter()
+                    .chain(&missing)
+                    .find(|a| a.id == *id)
+            })
             .collect();
         let system = !comparing && self.selected.is_none();
         if !system && apps.is_empty() {
@@ -151,35 +350,27 @@ impl HistoryUi {
             ui.weak("Выберите другое приложение или период.");
             return;
         }
-        let compact = ui.available_height() < 480.;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = if ui.available_width() > 960. {
+                18.
+            } else {
+                10.
+            };
             if self.details {
                 ui.heading("Подробности");
             } else {
-                ui.spacing_mut().item_spacing.x = 24.;
-                for (metric, label) in [
-                    (Metric::Cpu, if system { "Загрузка" } else { "CPU" }),
-                    (Metric::Ram, "Память"),
-                    (Metric::Gpu, "GPU"),
-                    (Metric::Download, "Приём"),
-                    (Metric::Upload, "Отдача"),
-                ] {
-                    let active = self.metric == metric;
-                    let tab = ui.add(
-                        Button::new(RichText::new(label).size(16.).color(if active {
-                            ACCENT
-                        } else {
-                            MUTED
-                        }))
-                        .frame(false),
-                    );
-                    if active {
-                        ui.painter()
-                            .hline(tab.rect.x_range(), tab.rect.bottom(), (2., ACCENT));
-                    }
-                    if tab.clicked() {
+                for metric in Metric::ALL {
+                    if tab(ui, metric.label(), self.metric == metric) {
                         self.metric = metric;
                     }
+                }
+                if ui.button("Настроить график").clicked() {
+                    self.draft = Some((
+                        0,
+                        self.charts[self.metric.index()],
+                        self.end.is_none(),
+                        self.hidden.clone(),
+                    ));
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -192,9 +383,6 @@ impl HistoryUi {
                     .clicked()
                 {
                     self.details = !self.details;
-                }
-                if !self.details && ui.available_width() > 170. {
-                    ui.weak("Среднее за 30 секунд");
                 }
             });
         });
@@ -220,129 +408,13 @@ impl HistoryUi {
             }
             return;
         }
-        let mut lines = Vec::new();
-        if system {
-            lines.push(ChartLine {
-                metric: self.metric,
-                name: "Компьютер",
-                points: &data.systems,
-                color: ACCENT,
-            });
-            if self.metric == Metric::Cpu {
-                lines[0].name = "CPU";
-                if data.systems.iter().any(|p| p.gpu_avg.is_some()) {
-                    lines.push(ChartLine {
-                        metric: Metric::Gpu,
-                        name: "GPU",
-                        points: &data.systems,
-                        color: GPU,
-                    });
-                }
-                if data.ram_total_bytes > 0 {
-                    lines.push(ChartLine {
-                        metric: Metric::RamPercent(data.ram_total_bytes),
-                        name: "Память",
-                        points: &data.systems,
-                        color: COLORS[2],
-                    });
-                }
-            }
-        } else {
-            for (i, app) in apps.iter().enumerate() {
-                let points = data
-                    .series
-                    .iter()
-                    .find(|s| s.application.id == app.id)
-                    .map_or(&[][..], |s| s.points.as_slice());
-                lines.push(ChartLine {
-                    metric: self.metric,
-                    name: &app.name,
-                    points,
-                    color: APP_COLORS[i],
-                });
-            }
-        }
         if !self.series_ready(mode) {
             ui.spinner();
             ui.label("Обновляем график…");
             return;
         }
-        comparison_chart(
-            ui,
-            &lines,
-            self.metric,
-            &self.query,
-            &mut self.pending_zoom,
-            compact,
-        );
+        self.chart(ui, data, &apps);
     }
-}
-
-fn comparison_chart(
-    ui: &mut Ui,
-    lines: &[ChartLine<'_>],
-    metric: Metric,
-    query: &HistoryQuery,
-    zoom: &mut Option<(i64, i64)>,
-    compact: bool,
-) {
-    ui.separator();
-    let row = if compact { 27. } else { 42. };
-    let h = (ui.available_height() - row * (lines.len() + 1) as f32 - 85.).clamp(105., 510.);
-    let cursor = plot(ui, "", lines, metric, query, zoom, h);
-    ui.separator();
-    ui.spacing_mut().item_spacing.y = 0.;
-    let mut legend = |name: &str, color, values: [String; 4]| {
-        ui.horizontal(|ui| {
-            let width = ui.available_width();
-            ui.spacing_mut().item_spacing.x = 0.;
-            ui.add_sized(
-                [width * 0.32, row],
-                egui::Label::new(RichText::new(name).color(color))
-                    .truncate()
-                    .halign(Align::Min),
-            )
-            .on_hover_text(name);
-            for value in values {
-                ui.add_sized(
-                    [width * 0.17, row],
-                    egui::Label::new(RichText::new(value).color(color))
-                        .halign(Align::Max)
-                        .truncate(),
-                );
-            }
-        });
-    };
-    legend(
-        "Источник",
-        MUTED,
-        [
-            cursor.map_or_else(|| "Под курсором".into(), |t| time(t, "%H:%M:%S")),
-            "В среднем".into(),
-            "Пик".into(),
-            "Покрытие".into(),
-        ],
-    );
-    for line in lines {
-        let m = line.metric;
-        let (avg, peak, secs) = statistics(line);
-        let current = cursor
-            .and_then(|t| hovered_point(line.points, t))
-            .and_then(|p| m.value(p));
-        let format = |val: Option<f64>| val.map_or_else(|| "—".into(), |v| m.format(v));
-        legend(
-            line.name,
-            line.color,
-            [
-                format(current),
-                format(avg),
-                format(peak),
-                format!("{:.1}%", coverage(secs, query.to - query.from)),
-            ],
-        );
-    }
-    ui.add_space(8.);
-    ui.weak("Выделите участок графика, чтобы приблизить период. Пропуски означают отсутствие измерений.");
 }
 
 // A peak is never inferred from bucket averages. GPU and network have no peak channel.
@@ -357,12 +429,7 @@ fn statistics(line: &ChartLine<'_>) -> (Option<f64>, Option<f64>, f64) {
         };
         sum += observed * value;
         secs += observed;
-        let sample = match m {
-            Metric::Cpu => p.cpu_peak,
-            Metric::Ram => p.ram_peak.map(|v| v as f64),
-            Metric::RamPercent(total) => p.ram_peak.map(|v| v as f64 * 100. / total as f64),
-            _ => None,
-        };
+        let sample = m.peak(p);
         if let Some(v) = sample {
             peak = Some(peak.map_or(v, |old| old.max(v)));
         }
@@ -370,6 +437,29 @@ fn statistics(line: &ChartLine<'_>) -> (Option<f64>, Option<f64>, f64) {
     ((secs > 0.).then(|| sum / secs), peak, secs)
 }
 
+#[test]
+fn local_range_requires_completed_aligned_intervals() {
+    let now = 1_750_000_020;
+    let range = |start, end| parse_range(&[time(start, LOCAL_TIME), time(end, LOCAL_TIME)], now);
+    assert_eq!(range(now - 90, now), Ok((now - 90, now)));
+    assert!(range(now - 30, now).is_err());
+    assert!(range(now - 91, now).is_err());
+    assert!(range(now - 90, now + 30).is_err());
+    assert!(range(now - 604830, now).is_err());
+}
+#[test]
+fn zero_measured_cpu_has_no_share() {
+    assert_eq!(
+        share(
+            &ApplicationSummary {
+                cpu_seconds: Some(0.),
+                ..Default::default()
+            },
+            0.
+        ),
+        None
+    );
+}
 #[test]
 fn chart_statistics_use_only_observed_seconds_and_true_peaks() {
     let points = [
@@ -402,6 +492,10 @@ fn chart_statistics_use_only_observed_seconds_and_true_peaks() {
 }
 
 fn app_details(ui: &mut Ui, app: &ApplicationSummary, total: f64, seconds: i64) {
+    if app.observed_secs <= 0. {
+        ui.weak("Нет измерений за выбранный период");
+        return;
+    }
     if app.executable.is_empty() {
         ui.weak("Путь недоступен; приложение определено по имени.");
     } else {

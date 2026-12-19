@@ -20,7 +20,7 @@ pub struct DeviceHistory {
 }
 
 pub const BUCKET_SECONDS: i64 = 30;
-pub const MAX_COMPARISON_APPS: usize = 4;
+pub const MAX_COMPARISON_APPS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HistoryConfig {
@@ -38,6 +38,7 @@ impl Default for HistoryConfig {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HistoryQuery {
+    pub cpu_leaders: bool,
     pub request_id: u64,
     pub from: i64,
     pub to: i64,

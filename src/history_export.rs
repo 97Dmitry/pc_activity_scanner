@@ -84,8 +84,10 @@ fn write_reports(dir: &Path, query: &HistoryQuery, view: &HistoryView) -> Result
     write_summary(file(dir, "application-summary.csv")?, query, view)?;
     write_supplementary(file(dir, "supplementary-summary.csv")?, query, view, false)?;
     write_points(file(dir, "system-series.csv")?, query, view, false)?;
-    if !view.data.series.is_empty() {
+    if !view.data.series.is_empty() || view.data.systems.iter().any(|p| !p.metrics.is_empty()) {
         write_supplementary(file(dir, "supplementary-series.csv")?, query, view, true)?;
+    }
+    if !view.data.series.is_empty() {
         write_points(
             file(dir, "selected-application-series.csv")?,
             query,
@@ -132,6 +134,9 @@ fn write_supplementary(
      -> Result<(), String> {
         for kind in MetricKind::ALL {
             let metric = values.get(&kind);
+            if scope == "measured_applications" && metric.is_none() {
+                continue;
+            }
             csv.write_record([
                 query.from.to_string(),
                 query.to.to_string(),
@@ -157,6 +162,16 @@ fn write_supplementary(
         Ok(())
     };
     if series {
+        for point in &view.data.systems {
+            row(
+                "measured_applications",
+                String::new(),
+                "",
+                "",
+                point.timestamp.to_string(),
+                &point.metrics,
+            )?;
+        }
         for series in &view.data.series {
             for point in &series.points {
                 row(
@@ -348,6 +363,7 @@ mod tests {
             from: 0,
             to: 30,
             application_ids: vec![7],
+            cpu_leaders: false,
         };
         let view = HistoryView {
             request_id: 1,
@@ -443,6 +459,7 @@ mod tests {
             from: 100,
             to: 200,
             application_ids: vec![3],
+            cpu_leaders: false,
         };
         let view = HistoryView {
             request_id: 7,
@@ -483,6 +500,31 @@ mod tests {
         let row = reader.records().next().unwrap().unwrap();
         assert_eq!(&row[5], "120");
         assert_eq!(&row[13], "");
+    }
+    #[test]
+    fn system_io_series_is_exported_without_a_selected_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut view = HistoryView::default();
+        let mut point = HistoryPoint::default();
+        point.metrics.insert(
+            crate::metrics::MetricKind::IoRead,
+            HistoricalMetric {
+                observed_secs: 2.,
+                average: 50.,
+                peak: 65.,
+                integral: 100.,
+            },
+        );
+        view.data.systems.push(point);
+        let path = export_to(dir.path(), &HistoryQuery::default(), &view, 42).unwrap();
+        let bytes = std::fs::read(path.join("supplementary-series.csv")).unwrap();
+        let mut reader = csv::ReaderBuilder::new()
+            .delimiter(b';')
+            .from_reader(&bytes[3..]);
+        let row = reader.records().next().unwrap().unwrap();
+        assert_eq!(&row[2], "measured_applications");
+        assert_eq!(&row[7], "IoRead");
+        assert_eq!(&row[13], "100.000");
     }
     #[test]
     fn simultaneous_exports_get_distinct_directories_and_only_requested_series() {

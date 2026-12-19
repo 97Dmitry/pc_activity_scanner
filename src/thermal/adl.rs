@@ -123,7 +123,10 @@ impl Driver {
                 .unwrap_or_default();
             log.append(
                 &id,
-                &format!("{name} [PCI {}:{}:{}]", a.bus, a.device, a.function),
+                &format!(
+                    "AMD #{} · {name} [PCI {}:{}:{}]",
+                    a.index, a.bus, a.device, a.function
+                ),
                 batch,
             );
         }
@@ -162,7 +165,7 @@ impl Log {
                     ThermalGroup::Gpu
                 },
                 id: format!("adl:{id}:{index}"),
-                label: format!("{name} · {label}"),
+                label: format!("{label} · {name}"),
                 source: "AMD ADL PMLog".into(),
                 celsius: (unit == "°C").then_some(raw as f64),
                 extra: (unit != "°C").then_some((raw as f64, unit)),

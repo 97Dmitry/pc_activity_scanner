@@ -472,6 +472,7 @@ mod tests {
     }
     fn request(service: &HistoryService, id: u64, now: i64) -> Arc<HistoryView> {
         assert!(service.request(HistoryQuery {
+            cpu_leaders: false,
             request_id: id,
             from: now - 60,
             to: now + 60,
@@ -549,7 +550,7 @@ mod tests {
         assert!(!s.request(HistoryQuery {
             from: 0,
             to: 10,
-            application_ids: vec![1, 2, 3, 4, 5],
+            application_ids: (1..=9).collect(),
             ..Default::default()
         }));
     }
