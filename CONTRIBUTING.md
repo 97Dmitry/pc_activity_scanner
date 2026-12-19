@@ -21,6 +21,29 @@ and resizing to 960×600. Set `SCANNER_SCREENSHOT=/absolute/path.png` to capture
 the window too (requires ImageMagick). This does not validate real tray/Polkit
 integration or Windows behavior.
 
+## Build from source
+
+Install rustup. `rust-toolchain.toml` pins Rust, rustfmt and Clippy;
+`Cargo.lock` pins dependency versions.
+
+Ubuntu/Kubuntu:
+
+```bash
+sudo apt install build-essential pkg-config libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libwayland-dev libssl-dev
+```
+
+Arch Linux:
+
+```bash
+sudo pacman -S --needed base-devel pkgconf libxcb libxkbcommon wayland openssl
+```
+
+Windows: install the MSVC toolchain and Visual Studio C++ Build Tools.
+
+From the repository root on either OS, run `cargo run --release --locked`.
+For a system-wide Linux installation, `bash scripts/install-linux.sh` builds
+the release and installs the binary and desktop file under `/usr/local` via sudo.
+
 ## Privilege boundary
 
 Never run the desktop GUI as root. The opt-in Linux NetHogs helper is only enabled from a root-owned installed binary under protected system directories; the development build has privileged collection disabled by design. Review all changes to that helper as security-sensitive.
