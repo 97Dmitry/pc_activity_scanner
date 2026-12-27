@@ -8,15 +8,99 @@ pub(in crate::ui::history) struct Picker {
     metric: Metric,
     ranking: Ranking,
     ascending: bool,
+    cache: Option<RankingCache>,
+}
+
+// Indices belong to one accepted query, never to a pending request.
+// Selection, scrolling and status updates do not change the ranking.
+struct RankingCache {
+    request_id: u64,
+    applications: usize,
+    search: String,
+    metric: Metric,
+    ranking: Ranking,
+    ascending: bool,
+    total: f64,
+    max: f64,
+    measured: bool,
+    rows: Vec<(usize, Option<f64>)>,
 }
 
 impl Picker {
+    pub(in crate::ui::history) fn for_window(metric: Metric, focus: bool) -> Self {
+        let mut picker = Self::new(metric);
+        if focus {
+            picker.ranking = if metric.ranks().contains(&Ranking::Peak) {
+                Ranking::Peak
+            } else {
+                Ranking::Mean
+            };
+        }
+        picker
+    }
+
     pub(in crate::ui::history) fn new(metric: Metric) -> Self {
         Self {
             metric,
             ranking: metric.ranks()[0],
             ..Default::default()
         }
+    }
+    fn rank(&mut self, request_id: u64, data: &HistoryData) -> &RankingCache {
+        if self.cache.as_ref().is_some_and(|c| {
+            c.request_id != request_id
+                || c.applications != data.applications.len()
+                || c.metric != self.metric
+                || c.ranking != self.ranking
+                || c.ascending != self.ascending
+                || c.search != self.search
+        }) {
+            self.cache = None;
+        }
+        self.cache.get_or_insert_with(|| {
+            let query = self.search.trim().to_lowercase();
+            let total = self.metric.total(data);
+            let mut rows: Vec<_> = data
+                .applications
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| {
+                    query.is_empty()
+                        || a.name.to_lowercase().contains(&query)
+                        || a.executable.to_lowercase().contains(&query)
+                })
+                .map(|(i, a)| (i, self.metric.score(a, self.ranking, total)))
+                .collect();
+            let measured = rows
+                .iter()
+                .any(|&(i, _)| self.metric.measured(&data.applications[i]) > 0.);
+            let max = if self.ranking == Ranking::Contribution {
+                100.
+            } else {
+                rows.iter().filter_map(|(_, s)| *s).fold(0., f64::max)
+            };
+            rows.sort_unstable_by(|(a, v), (b, u)| {
+                let key = |v: Option<f64>| {
+                    v.map(|x| if self.ascending { -x } else { x })
+                        .unwrap_or(f64::NEG_INFINITY)
+                };
+                key(*u)
+                    .total_cmp(&key(*v))
+                    .then_with(|| data.applications[*a].id.cmp(&data.applications[*b].id))
+            });
+            RankingCache {
+                request_id,
+                applications: data.applications.len(),
+                search: self.search.clone(),
+                metric: self.metric,
+                ranking: self.ranking,
+                ascending: self.ascending,
+                total,
+                max,
+                measured,
+                rows,
+            }
+        })
     }
     fn controls(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
@@ -88,6 +172,62 @@ impl Picker {
     }
 }
 
+#[test]
+fn cached_ranking_tracks_the_accepted_data_and_every_ranking_control() {
+    let mut data = HistoryData {
+        applications: (1..=3)
+            .map(|id| ApplicationSummary {
+                id,
+                name: format!("app{id}"),
+                executable: format!("/path/{id}"),
+                cpu_seconds: (id != 2).then_some(id as f64),
+                cpu_avg: (id != 2).then_some(10. / id as f64),
+                cpu_observed_secs: if id == 2 { 0. } else { 15. },
+                gpu_avg: Some((4 - id) as f64),
+                gpu_observed_secs: 30.,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut picker = Picker::new(Metric::Cpu);
+    let indices = |c: &RankingCache| c.rows.iter().map(|&(i, _)| i).collect::<Vec<_>>();
+    assert_eq!(indices(picker.rank(1, &data)), [2, 0, 1]);
+    assert!(picker.rank(1, &data).measured);
+    picker.search = "app2".into();
+    assert!(!picker.rank(1, &data).measured);
+    picker.search.clear();
+    picker.ascending = true;
+    assert_eq!(indices(picker.rank(1, &data)), [0, 2, 1]);
+    picker.search = "PATH/3".into();
+    assert_eq!(picker.rank(1, &data).rows, [(2, Some(75.))]);
+    picker.search.clear();
+    picker.ranking = Ranking::Mean;
+    assert_eq!(indices(picker.rank(1, &data)), [2, 0, 1]);
+    picker.metric = Metric::Gpu;
+    assert_eq!(indices(picker.rank(1, &data)), [2, 1, 0]);
+    data.applications.swap(0, 1);
+    assert_eq!(indices(picker.rank(2, &data)), [2, 0, 1]);
+    data.applications.clear();
+    assert!(picker.rank(2, &data).rows.is_empty());
+}
+
+#[test]
+fn zero_traffic_is_an_observation_even_without_a_contribution_percentage() {
+    let data = HistoryData {
+        applications: vec![ApplicationSummary {
+            network_observed_secs: 30.,
+            uploaded_bytes: Some(0.),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut picker = Picker::new(Metric::Upload);
+    let cache = picker.rank(1, &data);
+    assert_eq!(cache.rows, [(0, None)]);
+    assert!(cache.measured);
+}
+
 impl HistoryUi {
     pub(super) fn picker(&mut self, ui: &mut Ui, data: &HistoryData, comparing: bool) {
         let index = usize::from(comparing);
@@ -96,7 +236,6 @@ impl HistoryUi {
         let before = (picker.metric, picker.ranking, picker.ascending);
         picker.controls(ui);
         let m = picker.metric;
-        let total = m.total(data);
         let mut open = false;
         if !comparing {
             ui::card()
@@ -114,7 +253,15 @@ impl HistoryUi {
                                 self.selected = None;
                                 open = true;
                             }
-                            if !compact {
+                            peak_button(
+                                ui,
+                                &self.query,
+                                m,
+                                data.systems.iter(),
+                                &mut self.pending_zoom,
+                                &mut self.feedback,
+                            );
+                            if !compact && ui.available_width() > 340. {
                                 ui.weak("Выделите интервал, чтобы пересчитать вклад");
                             }
                         });
@@ -123,7 +270,7 @@ impl HistoryUi {
                         metric: m,
                         name: m.label(),
                         points: &data.systems,
-                        color: ACCENT,
+                        color: m.color(),
                     };
                     let preview = ChartOptions {
                         peaks: u8::from(picker.ranking == Ranking::Peak),
@@ -190,6 +337,24 @@ impl HistoryUi {
                 .inner
             })
             .inner;
+        let cache = picker.rank(self.query.request_id, data);
+        if !cache.rows.is_empty() {
+            if !cache.measured {
+                ui.weak(if !cache.search.trim().is_empty() {
+                    "Для найденных приложений нет измерений этого ресурса за выбранный период."
+                } else {
+                    match m {
+                        Metric::Download | Metric::Upload | Metric::Traffic => {
+                            "Нет данных о трафике приложений. Общий трафик компьютера измеряется отдельно."
+                        }
+                        Metric::Gpu => "Нет данных о загрузке GPU по приложениям за этот период.",
+                        _ => "Нет измерений этого ресурса по приложениям за выбранный период.",
+                    }
+                });
+            } else if cache.ranking == Ranking::Contribution && cache.total == 0. {
+                ui.weak("Сумма измерений равна нулю. Доли приложений не вычисляются.");
+            }
+        }
         let footer = if comparing {
             if compact { 51. } else { 70. }
         } else {
@@ -258,30 +423,7 @@ impl HistoryUi {
                     picker.ranking = rank;
                 }
             }
-            let query = picker.search.trim().to_lowercase();
             let rank = picker.ranking;
-            let mut apps: Vec<_> = data
-                .applications
-                .iter()
-                .filter(|a| {
-                    query.is_empty()
-                        || a.name.to_lowercase().contains(&query)
-                        || a.executable.to_lowercase().contains(&query)
-                })
-                .map(|a| (a, m.score(a, rank, total)))
-                .collect();
-            let max = if rank == Ranking::Contribution {
-                100.
-            } else {
-                apps.iter().filter_map(|(_, s)| *s).fold(0., f64::max)
-            };
-            apps.sort_unstable_by(|(a, v), (b, u)| {
-                let key = |v: Option<f64>| {
-                    v.map(|x| if picker.ascending { -x } else { x })
-                        .unwrap_or(f64::NEG_INFINITY)
-                };
-                key(*u).total_cmp(&key(*v)).then_with(|| a.id.cmp(&b.id))
-            });
             let mut scroll = ScrollArea::vertical()
                 .id_salt(("choices", index))
                 .max_height(height - header_h)
@@ -290,25 +432,30 @@ impl HistoryUi {
             if changed || before != (m, rank, picker.ascending) {
                 scroll = scroll.vertical_scroll_offset(0.);
             }
-            if apps.is_empty() {
+            let cache = picker.rank(self.query.request_id, data);
+            if cache.rows.is_empty() {
                 ui.allocate_ui(vec2(w, height - header_h), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(16.);
-                        ui.heading(if query.is_empty() {
+                        ui.heading(if picker.search.trim().is_empty() {
                             "Нет приложений за период"
                         } else {
                             "Совпадений нет"
                         });
-                        if !query.is_empty() && ui.button("Очистить поиск").clicked() {
+                        if !picker.search.trim().is_empty() && ui.button("Очистить поиск").clicked()
+                        {
                             picker.search.clear();
                         }
                     })
                 });
             } else {
                 let row = if compact { 35. } else { 51. };
-                scroll.show_rows(ui, row, apps.len(), |ui, range| {
+                let total = cache.total;
+                let max = cache.max;
+                scroll.show_rows(ui, row, cache.rows.len(), |ui, range| {
                     for i in range {
-                        let (a, value) = apps[i];
+                        let (index, value) = cache.rows[i];
+                        let a = &data.applications[index];
                         let selected = comparing && self.compare.contains(&a.id);
                         let enabled =
                             !comparing || selected || self.compare.len() < MAX_COMPARISON_APPS;

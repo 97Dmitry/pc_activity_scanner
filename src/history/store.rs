@@ -1,4 +1,4 @@
-use super::aggregation::{Bucket, Metric};
+use super::aggregation::{Bucket, Metric as BucketMetric};
 use super::types::*;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
@@ -23,6 +23,12 @@ pub(super) struct Store {
     _writer_lock: WriterLock,
 }
 impl Store {
+    #[cfg(test)]
+    pub(super) fn reject_writes(&self, reject: bool) {
+        self.connection
+            .pragma_update(None, "query_only", reject)
+            .unwrap();
+    }
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".lock");
@@ -124,11 +130,24 @@ impl Store {
         }
         Ok(value)
     }
-    pub fn save(&mut self, buckets: Vec<Bucket>) -> Result<(), String> {
-        self.save_inner(buckets)
+    pub fn save(&mut self, buckets: impl AsRef<[Bucket]>) -> Result<(), String> {
+        self.save_inner(buckets.as_ref())
             .map_err(|e| format!("History write: {e}"))
     }
-    fn save_inner(&mut self, buckets: Vec<Bucket>) -> Result<(), rusqlite::Error> {
+    /// A commit error can leave the outcome uncertain. The exclusive writer
+    /// never advances to the next batch until this one has been resolved.
+    pub fn retry(&mut self, buckets: &[Bucket]) -> Result<(), String> {
+        if !self.connection.is_autocommit() {
+            return Err("History transaction is still open".into());
+        }
+        if let Some(end) = buckets.last().map(|b| b.observed_until)
+            && self.high_water()?.is_some_and(|watermark| watermark >= end)
+        {
+            return Ok(());
+        }
+        self.save(buckets)
+    }
+    fn save_inner(&mut self, buckets: &[Bucket]) -> Result<(), rusqlite::Error> {
         if buckets.is_empty() {
             return Ok(());
         }
@@ -138,7 +157,7 @@ impl Store {
                 "UPDATE history_state SET high_water=max(coalesce(high_water,?1),?1) WHERE id=1",
                 [bucket.observed_until],
             )?;
-            save_metric(&tx, &bucket, 0, &bucket.system, bucket.last_seen)?;
+            save_metric(&tx, bucket, 0, &bucket.system, bucket.last_seen)?;
             save_extra(&tx, bucket.timestamp, 0, "", "", &bucket.system.extra)?;
             for (key, app) in &bucket.applications {
                 tx.execute("INSERT INTO applications(identity,name,executable) VALUES (?1,?2,?3) ON CONFLICT(identity) DO UPDATE SET name=excluded.name,executable=excluded.executable",params![key,app.name,app.executable])?;
@@ -147,7 +166,7 @@ impl Store {
                     [key],
                     |r| r.get(0),
                 )?;
-                save_metric(&tx, &bucket, id, &app.metric, app.last_seen)?;
+                save_metric(&tx, bucket, id, &app.metric, app.last_seen)?;
                 save_extra(&tx, bucket.timestamp, id, "", &app.name, &app.metric.extra)?;
             }
             for (id, device) in &bucket.devices {
@@ -164,7 +183,8 @@ impl Store {
         if query.to <= query.from
             || query.to.saturating_sub(query.from) > MAX_RANGE
             || query.application_ids.len() > MAX_COMPARISON_APPS
-            || (query.cpu_leaders && !query.application_ids.is_empty())
+            || (query.leaders_by.is_some() && !query.application_ids.is_empty())
+            || matches!(query.leaders_by, Some(Metric::RamPercent(_)))
         {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -213,17 +233,28 @@ impl Store {
         })?;
         data.applications = rows.collect::<Result<_, _>>()?;
         self.extra_summaries(query, &mut data)?;
-        // The summary query orders by measured CPU integral, then stable id.
-        // Resolve automatic selection here so refresh cannot mix two windows.
+        // Resolve against this result, including extra metrics, so refresh
+        // cannot mix two windows. Keep the summary's default order intact.
         let leaders: Vec<_>;
-        let ids = if query.cpu_leaders {
-            leaders = data
+        let ids = if let Some(metric) = query.leaders_by {
+            let mut ranked: Vec<_> = data
                 .applications
                 .iter()
-                .filter(|a| a.cpu_seconds.is_some())
-                .take(4)
-                .map(|a| a.id)
+                .filter_map(|a| {
+                    if metric.measured(a) <= 0. {
+                        return None;
+                    }
+                    // GPU percentages are not additive: rank by observed average.
+                    let score = if metric == Metric::Gpu {
+                        a.gpu_avg
+                    } else {
+                        metric.weight(a)
+                    }?;
+                    score.is_finite().then_some((a.id, score))
+                })
                 .collect();
+            ranked.sort_unstable_by(|(a, x), (b, y)| y.total_cmp(x).then_with(|| a.cmp(b)));
+            leaders = ranked.into_iter().take(4).map(|(id, _)| id).collect();
             &leaders
         } else {
             &query.application_ids
@@ -343,14 +374,13 @@ impl Store {
     }
     pub fn retain(&mut self, now: i64, days: u32) -> Result<(), String> {
         let cutoff = now.saturating_sub(i64::from(days) * 86400);
-        self.connection
-            .execute("DELETE FROM buckets WHERE timestamp<?1", [cutoff])
+        let tx = self.connection.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM buckets WHERE timestamp<?1", [cutoff])
             .map_err(|e| e.to_string())?;
-        self.connection
-            .execute("DELETE FROM extra_metrics WHERE timestamp<?1", [cutoff])
+        tx.execute("DELETE FROM extra_metrics WHERE timestamp<?1", [cutoff])
             .map_err(|e| e.to_string())?;
-        self.connection.execute("DELETE FROM applications WHERE NOT EXISTS (SELECT 1 FROM buckets WHERE application_id=applications.id)",[]).map_err(|e|e.to_string())?;
-        Ok(())
+        tx.execute("DELETE FROM applications WHERE NOT EXISTS (SELECT 1 FROM buckets WHERE application_id=applications.id)",[]).map_err(|e|e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
     pub fn clear(&mut self) -> Result<(), String> {
         let tx = self.connection.transaction().map_err(|e| e.to_string())?;
@@ -362,7 +392,9 @@ impl Store {
             .map_err(|e| e.to_string())?;
         tx.execute("UPDATE history_state SET high_water=NULL WHERE id=1", [])
             .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
+    }
+    pub fn checkpoint(&self) -> Result<(), String> {
         self.connection
             .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| e.to_string())
@@ -414,7 +446,7 @@ fn save_metric(
     connection: &Connection,
     bucket: &Bucket,
     id: i64,
-    m: &Metric,
+    m: &BucketMetric,
     last_seen: i64,
 ) -> Result<(), rusqlite::Error> {
     connection.execute("INSERT INTO buckets VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
@@ -431,7 +463,7 @@ mod tests {
     use super::super::aggregation::AppMetric;
     use super::*;
     fn bucket(at: i64) -> Bucket {
-        let metric = Metric {
+        let metric = BucketMetric {
             extra: Default::default(),
             seconds: 10.0,
             cpu_seconds: 10.0,
@@ -467,7 +499,7 @@ mod tests {
     }
     fn query() -> HistoryQuery {
         HistoryQuery {
-            cpu_leaders: false,
+            leaders_by: None,
             request_id: 42,
             from: 0,
             to: 1000,
@@ -493,7 +525,7 @@ mod tests {
         metric.cpu_seconds = 0.;
         store.save(vec![first, last]).unwrap();
         let mut q = HistoryQuery {
-            cpu_leaders: true,
+            leaders_by: Some(Metric::Cpu),
             ..query()
         };
         let data = store.query(&q).unwrap();
@@ -503,6 +535,62 @@ mod tests {
         assert_eq!(data.series[3].application.name, "app3");
         q.from = 90;
         assert!(store.query(&q).unwrap().series.is_empty());
+    }
+
+    #[test]
+    fn automatic_selection_respects_metric_and_ignores_unknowns() {
+        use super::super::types::Metric as Resource;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("auto-metric")).unwrap();
+        let mut b = bucket(30);
+        let mut other = b.applications["path:/a"].clone();
+        other.name = "b".into();
+        other.executable = "/b".into();
+        other.metric.cpu_sum = 5.;
+        other.metric.ram_sum = 2050.;
+        other.metric.gpu_seconds = 0.;
+        other.metric.down = 250.;
+        other.metric.up = 20.;
+        b.applications.insert("path:/b".into(), other);
+        store.save([b]).unwrap();
+        for (resource, expected) in [
+            (Resource::Cpu, vec!["a", "b"]),
+            (Resource::Ram, vec!["b", "a"]),
+            (Resource::Gpu, vec!["a"]),
+            (Resource::Traffic, vec!["b", "a"]),
+            (Resource::Download, vec!["b", "a"]),
+            (Resource::Upload, vec!["a", "b"]),
+            (Resource::Read, vec![]),
+            (Resource::Write, vec![]),
+        ] {
+            let q = HistoryQuery {
+                leaders_by: Some(resource),
+                ..query()
+            };
+            let data = store.query(&q).unwrap();
+            let names: Vec<_> = data
+                .series
+                .iter()
+                .map(|s| s.application.name.as_str())
+                .collect();
+            assert_eq!(names, expected, "{resource:?}");
+            assert!(
+                store
+                    .query(&HistoryQuery {
+                        application_ids: vec![1],
+                        ..q
+                    })
+                    .is_err()
+            );
+        }
+        assert!(
+            store
+                .query(&HistoryQuery {
+                    leaders_by: Some(Resource::RamPercent(4096)),
+                    ..query()
+                })
+                .is_err()
+        );
     }
 
     #[test]
@@ -684,6 +772,15 @@ mod tests {
         assert_eq!(selected.latest_timestamp, Some(70));
     }
     #[test]
+    fn retention_rolls_back_if_orphan_cleanup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("h")).unwrap();
+        store.save(vec![bucket(30)]).unwrap();
+        store.connection.execute_batch("CREATE TRIGGER block_cleanup BEFORE DELETE ON applications BEGIN SELECT RAISE(ABORT,'blocked'); END;").unwrap();
+        assert!(store.retain(90_100, 1).is_err());
+        assert_eq!(store.query(&query()).unwrap().recorded_secs, 10.);
+    }
+    #[test]
     fn retention_prunes_orphans_and_clear_removes_history() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("h")).unwrap();
@@ -786,6 +883,7 @@ mod tests {
                 process_rows: vec![ProcessRow {
                     pid: 1,
                     started_at: 1,
+                    lifetime: Some(101),
                     name: "worker".into(),
                     executable: "/a".into(),
                     cpu_pct: Some(10.0),
@@ -852,6 +950,7 @@ mod tests {
                 process_rows: vec![ProcessRow {
                     pid: 1,
                     started_at: 1,
+                    lifetime: Some(101),
                     name: "a".into(),
                     executable: "/a".into(),
                     downloaded_bytes: Some(total),
@@ -945,6 +1044,7 @@ fn seed_twelve_hours(path: &Path, end: i64, with_gap: bool) -> Result<(), String
             rows.push(ProcessRow {
                 pid,
                 started_at: start as u64,
+                lifetime: Some(100 + u64::from(pid)),
                 name: name.into(),
                 executable: format!("/opt/history-fixture/{name}"),
                 cpu_pct: Some(cpu),
@@ -985,7 +1085,7 @@ mod long_range_tests {
         seed_twelve_hours(&path, end, false).unwrap();
         let store = Store::open(&path).unwrap();
         let mut query = HistoryQuery {
-            cpu_leaders: false,
+            leaders_by: None,
             from: end - 43200,
             to: end,
             application_ids: vec![],

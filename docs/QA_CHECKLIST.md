@@ -8,6 +8,10 @@ This project is not declared production-ready until the following pass on actual
   events, quit, process filters, CSV and settings toggles.
 - [ ] With no GPU data, check for a dash and no synthetic line. Pause and
   resume: verify the minute graph does not connect across the gap.
+- [ ] Hover an earlier spike and check the time, value and four leaders at
+  960×600. Click the sample and verify its two-minute history window. Switch
+  RX/TX; verify separate rankings and a clear explanation when app traffic
+  is unavailable. Verify that a reused PID cannot select the new process.
 - [ ] Request a week with one day retained; verify dates and partial coverage.
 - [ ] Windows 11 x64 clean user profile, no development tools: packaged `.exe` launches normally, icon visible.
 - [ ] Kubuntu (Plasma + Wayland) on a non-root account: Linux binary launches, renders Cyrillic font, loads processes.
@@ -31,6 +35,12 @@ This project is not declared production-ready until the following pass on actual
 - [ ] Search by executable name, PID and path, including international text.
 - [ ] With grouping enabled, search a child PID and a path shared by only one same-name process; only matching processes contribute to the result.
 - [ ] At 960×600, navigation and status stay visible; settings scroll; basic/detailed tables and context-menu copying work.
+- [ ] Open Processes from a RAM or TX card. Check descending sort even with
+  that column hidden. Scroll both axes: header, name and visible PID stay pinned.
+  Resize a column, restart and verify the chosen column set. Use Ctrl+F and
+  remove active filters without clearing the query or changing the tree mode.
+- [ ] Follow a leader to its process panel. Check confirmed parent, connections,
+  path pasted into another app and application history for matching paths.
 - [ ] Empty search results explain how to reset filters; first startup and pause show clear status.
 - [ ] Sort all 20 detailed columns ascending/descending; unknown metrics stay at the bottom.
 - [ ] Toggle filters and name grouping while processes enter/exit; no crash or flickering.
@@ -44,19 +54,25 @@ This project is not declared production-ready until the following pass on actual
   menu and Quit on Windows and a Linux host forwarding primary activations.
 - [ ] Tray unavailable: app still exits on close; settings provide a useful message.
 - [ ] Pause and resume with process churn; no spurious spikes.
+- [ ] Pause on Settings, hide and restore via the tray, then resume from
+  History. Notifications, completed exports and Quit must still be handled.
 - [ ] NetHogs at 5-second polling: all two-second frames contribute to session totals. A pause longer than 8.5 minutes reports dropped frames; totals are then incomplete estimates.
 - [ ] Rapidly disable/re-enable NetHogs: UI stays responsive and old helper errors/EOF do not clear the new session.
 - [ ] Export twice rapidly: both CSVs exist. Verify UTF-8 Cyrillic, delimiter, sorting, CSV escaping and Excel formula safety.
 
 ## Persistent history / analytics
 - [ ] Observe graphs across multiple 15-second background refreshes; data does not disappear and scroll position stays stable.
-- [ ] At 960×600 and larger, 14px axes/ticks remain readable; drag either direction to zoom (min60s), verify ranking/CSV share the range, then reset to15 minutes.
+- [ ] At 960×600 and larger, axes/ticks remain readable; drag either direction to zoom (min 60s), verify ranking/CSV share the range, then reset to one hour.
 - [ ] A fresh profile shows live resources and an honest empty history; points appear as recording proceeds.
 - [ ] Record for over a minute, exit normally, restart and verify stored points/applications remain.
 - [ ] Without selecting any rows, check the five synchronized history lanes
   and application table. Compare opens with up to four CPU-time leaders.
-  Narrow the period and check the order, plotted series, bars and CSV against
-  that same interval. Test an interval without measured CPU and manual override.
+  Switch to RAM, GPU, directional traffic and I/O. Narrow the period and check
+  order, plotted series, bars and CSV against that same interval. Test empty
+  and partial coverage, zero totals and manual override. Click each value and
+  confirm the matching application and resource open.
+- [ ] Jump to a recorded CPU/RAM/I/O peak with smoothing enabled, undo, then
+  hide the highest series and repeat. No peak jump for GPU or traffic.
 - [ ] 5/15/30-minute, 1/6/12/24-hour and weekly ranges and Earlier/Later/Now select the displayed window; exited apps remain inspectable.
 - [ ] Ranking identifies executables with equal names/different paths, and distinguishes CPU contribution from observed-time CPU average.
 - [ ] Select an app, inspect CPU/RAM/GPU/network/I/O plots, compare up to eight apps, change metrics and search.
@@ -80,6 +96,12 @@ This project is not declared production-ready until the following pass on actual
 - [ ] Hover reports actual bucket times/values; default CPU/GPU axis stays 0–100; offline, unknown and partial intervals are not bridged.
 - [ ] Pause/resume (including rapid toggles), hidden window and Settings do not misattribute or interrupt intended recording.
 - [ ] Disable recording, browse existing history, set 1/3/7-day retention, and confirm clear; cancel preserves data.
+- [ ] With an isolated seven-day profile, simulate missing or malformed
+  settings. Check recording, automatic expiry and clear stay blocked. Recover
+  explicitly and check backup contents, recording off and seven-day retention.
+- [ ] Toggle tray settings and change retention while sampling. Verify no lost
+  interval. Simulate a transient write failure on test data, check retry adds
+  the batch once and permanent loss is distinguished from queue drops.
 - [ ] Export a historical result; query timestamps, coverage, unknown blanks, spreadsheet text protection and distinct filenames are correct.
 - [ ] Unwritable/invalid/locked database shows an error while live processes remain available; second history writer is handled safely.
 - [ ] Long synthetic 12-hour fixtures/reopen/query tests pass; a real overnight 12-hour session remains a separate acceptance check.
@@ -93,7 +115,9 @@ This project is not declared production-ready until the following pass on actual
 - [ ] Windows: from Downloads, explicit elevated setup creates a protected managed copy and Highest task; no manual folder steps. Cancel UAC and recover without disabled controls.
 - [ ] Managed install pins source hash, rejects tampering/reparse/unrelated markers; repeat same version and retarget a new version while old managed EXE runs.
 - [ ] Fresh and migrated profiles offer visible full monitoring; Enable/Skip/Retry/explicit Disable persist coherently and never distribute global traffic across apps.
-- [ ] Settings show functional controls; raw CLIXML, paths, driver/backend details appear only in Diagnostics with Copy. Errors preserve actual startup state and usable recovery.
+- [ ] Settings show functional controls, storage and recovery paths. Raw CLIXML
+  and driver/backend details appear in Diagnostics with Copy. Errors preserve
+  actual startup state and usable recovery.
 - [ ] CPU contribution value is readable for 0%, partial and full bars at 960×600.
 - [ ] Windows: move portable EXE, re-query stale task, repair/downgrade/remove it; unrelated task collisions fail closed.
 - [ ] Windows: alternate UAC credentials do not change task principal; standard user cannot select automatic Highest.

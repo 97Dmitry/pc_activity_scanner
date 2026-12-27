@@ -81,7 +81,7 @@ impl HistoryUi {
                 }
                 let result = parse_range(&fields, chrono::Utc::now().timestamp());
                 if let Err(reason) = result {
-                    ui.colored_label(RAM, reason);
+                    ui.colored_label(AMBER, reason);
                 }
                 ui.horizontal(|ui| {
                     if ui
@@ -124,6 +124,9 @@ impl HistoryUi {
                     }),
                 );
                 self.period_menu(ui);
+                if comparing && !custom {
+                    resource_menu(ui, &mut self.auto_metric);
+                }
                 if self.end.is_some() && ui.button("Сейчас").clicked() {
                     self.end = None;
                 }
@@ -246,6 +249,7 @@ impl HistoryUi {
         ];
         egui::ComboBox::from_id_salt("history-period")
             .width(138.)
+            .height(410.)
             .selected_text(
                 PERIODS
                     .iter()
@@ -260,6 +264,13 @@ impl HistoryUi {
                     ui.selectable_value(&mut self.seconds, seconds, label);
                 }
                 ui.separator();
+                if !self.undo.is_empty()
+                    && ui.button("Вернуть период").clicked()
+                    && let Some(previous) = self.undo.pop()
+                {
+                    (self.seconds, self.end) = previous;
+                    ui.close();
+                }
                 if ui.button("Свой период…").clicked() {
                     self.open_range();
                     ui.close();
@@ -276,18 +287,20 @@ impl HistoryUi {
     pub(super) fn series_ready(&self, mode: HistoryMode) -> bool {
         match mode {
             HistoryMode::Applications => {
-                self.query.application_ids.iter().copied().eq(self.selected)
+                self.query.leaders_by.is_none()
+                    && self.query.application_ids.iter().copied().eq(self.selected)
             }
-            HistoryMode::Compare if !self.manual[1] => self.query.cpu_leaders,
+            HistoryMode::Compare if !self.manual[1] => {
+                self.query.leaders_by == Some(self.auto_metric)
+            }
             HistoryMode::Compare => {
-                !self.query.cpu_leaders && self.query.application_ids == self.compare
+                self.query.leaders_by.is_none() && self.query.application_ids == self.compare
             }
         }
     }
 
     pub(super) fn workspace(&mut self, ui: &mut Ui, data: &HistoryData, mode: HistoryMode) {
         let comparing = mode == HistoryMode::Compare;
-        let total = data.applications.iter().filter_map(|a| a.cpu_seconds).sum();
         let index = usize::from(comparing);
         if comparing && self.compare.len() < 2 {
             self.show_chart[index] = false;
@@ -317,12 +330,12 @@ impl HistoryUi {
             .show(ui, |ui| {
                 ui::card().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    self.inspector(ui, data, mode, total);
+                    self.inspector(ui, data, mode);
                 });
             });
     }
 
-    fn inspector(&mut self, ui: &mut Ui, data: &HistoryData, mode: HistoryMode, total: f64) {
+    fn inspector(&mut self, ui: &mut Ui, data: &HistoryData, mode: HistoryMode) {
         let comparing = mode == HistoryMode::Compare;
         let ids = if comparing {
             self.compare.as_slice()
@@ -400,6 +413,7 @@ impl HistoryUi {
                     extra_metrics(ui, ("device-extra", &device.id), &device.metrics);
                 }
             }
+            let total = Metric::Cpu.total(data);
             for app in apps {
                 if comparing {
                     ui.heading(&app.name);
@@ -417,6 +431,107 @@ impl HistoryUi {
     }
 }
 
+fn resource_menu(ui: &mut Ui, metric: &mut Metric) {
+    egui::ComboBox::from_id_salt("comparison-resource")
+        .width(112.)
+        .height(340.)
+        .selected_text(metric.label())
+        .show_ui(ui, |ui| {
+            for choice in Metric::ALL {
+                ui.selectable_value(metric, choice, choice.label())
+                    .on_hover_text(choice.help());
+            }
+        });
+}
+
+// The database stores the bucket containing the peak, never its exact second.
+fn peak_window<'a>(
+    query: &HistoryQuery,
+    metric: Metric,
+    points: impl Iterator<Item = &'a HistoryPoint>,
+) -> Option<(i64, i64)> {
+    let span = query.to - query.from;
+    if span <= 60 {
+        return None;
+    }
+    let (at, _) = points
+        .filter(|p| (query.from..query.to).contains(&p.timestamp) && metric.observed(p) > 0.)
+        .filter_map(|p| Some((p.timestamp, metric.peak(p).filter(|v| v.is_finite())?)))
+        .max_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| b.cmp(a)))?;
+    let length = if span > 120 { 120 } else { 60 };
+    let from = (at - length / 2).clamp(query.from, query.to - length);
+    Some((from, from + length))
+}
+
+fn peak_button<'a>(
+    ui: &mut Ui,
+    query: &HistoryQuery,
+    metric: Metric,
+    points: impl Iterator<Item = &'a HistoryPoint>,
+    zoom: &mut Option<(i64, i64)>,
+    feedback: &mut Option<String>,
+) {
+    if query.to - query.from > 60 && metric.ranks().contains(&Ranking::Peak)
+        && ui.button("К пику")
+            .on_hover_text("Приблизить 30-секундный интервал с наибольшим измеренным пиком видимых рядов. При равенстве — первый.")
+            .clicked()
+    {
+        // Only scan the raw, unrounded series on a click, independently of plot reduction.
+        if let Some(range) = peak_window(query, metric, points) {
+            *zoom = Some(range);
+        } else {
+            *feedback = Some(format!("{}: за этот период нет измерений пика.", metric.label()));
+        }
+    }
+}
+
+#[test]
+fn peak_zoom_uses_measured_peaks_and_stays_inside_the_displayed_window() {
+    let mut query = HistoryQuery {
+        from: 30,
+        to: 330,
+        ..Default::default()
+    };
+    let cpu = |timestamp, peak, seconds| HistoryPoint {
+        timestamp,
+        cpu_peak: Some(peak),
+        cpu_observed_secs: seconds,
+        gpu_avg: Some(92.),
+        gpu_observed_secs: 30.,
+        ..Default::default()
+    };
+    let points = [
+        cpu(0, 100., 30.),
+        cpu(30, 5., 30.),
+        cpu(60, 92., 0.),
+        cpu(150, 33., 1.),
+        cpu(180, f64::NAN, 30.),
+        cpu(240, 33., 30.),
+        cpu(300, 2., 30.),
+    ];
+    assert_eq!(
+        peak_window(&query, Metric::Cpu, points.iter().rev()),
+        Some((90, 210))
+    );
+    assert_eq!(
+        peak_window(&query, Metric::Cpu, points[..3].iter()),
+        Some((30, 150))
+    );
+    assert_eq!(
+        peak_window(&query, Metric::Cpu, points[6..].iter()),
+        Some((210, 330))
+    );
+    assert_eq!(peak_window(&query, Metric::Gpu, points.iter()), None);
+    assert_eq!(peak_window(&query, Metric::Download, points.iter()), None);
+    query.to = 120;
+    assert_eq!(
+        peak_window(&query, Metric::Cpu, points.iter()),
+        Some((30, 90))
+    );
+    query.to = 90;
+    assert_eq!(peak_window(&query, Metric::Cpu, points.iter()), None);
+}
+
 // A peak is never inferred from bucket averages. GPU and network have no peak channel.
 fn statistics(line: &ChartLine<'_>) -> (Option<f64>, Option<f64>, f64) {
     let m = line.metric;
@@ -429,7 +544,7 @@ fn statistics(line: &ChartLine<'_>) -> (Option<f64>, Option<f64>, f64) {
         };
         sum += observed * value;
         secs += observed;
-        let sample = m.peak(p);
+        let sample = m.peak(p).filter(|v| v.is_finite());
         if let Some(v) = sample {
             peak = Some(peak.map_or(v, |old| old.max(v)));
         }

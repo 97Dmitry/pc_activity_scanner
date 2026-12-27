@@ -2,6 +2,8 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub mod minute;
+
 /// One observed process lifetime. Native tokens preserve sub-second identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ProcessIdentity {
@@ -47,6 +49,14 @@ impl ProcessRow {
             started_at: self.started_at,
             lifetime: self.lifetime,
         }
+    }
+}
+
+impl Snapshot {
+    /// Never follow a PID across a restart, or use seconds alone as an identity.
+    pub fn process(&self, identity: ProcessIdentity) -> Option<&ProcessRow> {
+        identity.lifetime?;
+        self.process_rows.iter().find(|r| r.identity() == identity)
     }
 }
 
@@ -135,7 +145,7 @@ pub struct Snapshot {
     pub updated_at: Option<std::time::Instant>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SortColumn {
     Name,
     Pid,
@@ -151,6 +161,16 @@ pub enum SortColumn {
 }
 
 impl SortColumn {
+    pub const BASIC: [Self; 7] = [
+        Self::Name,
+        Self::Pid,
+        Self::Cpu,
+        Self::Gpu,
+        Self::Ram,
+        Self::Down,
+        Self::Up,
+    ];
+
     pub const ALL: [(SortColumn, &'static str); 20] = [
         (Self::Name, "Процесс"),
         (Self::Pid, "PID"),
@@ -310,6 +330,13 @@ impl Default for Filters {
 }
 
 impl Filters {
+    pub fn clear_thresholds(&mut self) {
+        self.only_active = false;
+        self.only_network = false;
+        self.minimum_cpu = 0.;
+        self.minimum_ram_mb = 0;
+    }
+
     pub fn apply(&self, rows: &[ProcessRow], sort: SortOrder) -> Vec<ProcessRow> {
         self.build(rows, sort, &HashSet::new())
     }
@@ -653,6 +680,39 @@ mod tests {
             .sort(&mut rows);
             assert_eq!(rows[0].pid, 1);
         }
+    }
+
+    #[test]
+    fn process_drilldown_never_substitutes_a_reused_or_unconfirmed_pid() {
+        let mut snap = Snapshot {
+            process_rows: vec![native_row(9, None, 100, 2.)],
+            ..Default::default()
+        };
+        let id = snap.process_rows[0].identity();
+        assert_eq!(snap.process(id).unwrap().pid, 9);
+        snap.process_rows[0].lifetime = Some(101);
+        assert!(snap.process(id).is_none());
+        snap.process_rows[0].lifetime = None;
+        assert!(snap.process(snap.process_rows[0].identity()).is_none());
+    }
+
+    #[test]
+    fn clearing_activity_filters_preserves_search_and_mode() {
+        let expected = Filters {
+            query: "/usr/".into(),
+            group_by_name: false,
+            tree: true,
+            ..Default::default()
+        };
+        let mut filters = Filters {
+            only_active: true,
+            only_network: true,
+            minimum_cpu: 5.,
+            minimum_ram_mb: 200,
+            ..expected.clone()
+        };
+        filters.clear_thresholds();
+        assert_eq!(filters, expected);
     }
 
     #[test]

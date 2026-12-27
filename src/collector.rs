@@ -1,7 +1,10 @@
 #[cfg(target_os = "linux")]
 use crate::gpu::drm::DrmSampler;
-use crate::model::{ProcessRow, Snapshot};
-use crate::network::{NetworkFrame, NetworkSample};
+use crate::model::{
+    ProcessRow, Snapshot,
+    minute::{Minute, Sample},
+};
+use crate::network::{MAX_FRAME_AGE, NetworkFrame, NetworkSample};
 #[cfg(target_os = "linux")]
 use crate::nvidia::{NvidiaState, start_nvidia_sampler};
 use std::collections::HashMap;
@@ -94,6 +97,63 @@ impl TrafficLedger {
         }
     }
 
+    fn apply(
+        &mut self,
+        processes: &mut [ProcessRow],
+        net: &NetworkSample,
+        frames: &std::collections::VecDeque<NetworkFrame>,
+        mut identity: impl FnMut(u32) -> Option<u64>,
+    ) {
+        // Rows are rebuilt with unknown traffic at every tick. A disabled
+        // session may still have queued frames or totals that need validation.
+        if frames.is_empty() && self.totals.is_empty() && !net.has_fresh_data(MAX_FRAME_AGE) {
+            return;
+        }
+        // Verify current native identity once per row, after the authoritative
+        // detail snapshot and before accounting any buffered frame.
+        let identities: HashMap<_, _> = processes
+            .iter()
+            .filter_map(|row| {
+                let token = row.lifetime?;
+                (identity(row.pid) == Some(token)).then_some((row.pid, (row.started_at, token)))
+            })
+            .collect();
+        for frame in frames {
+            self.record_frame(frame, |pid| {
+                identities
+                    .get(&pid)
+                    .map(|(started, token)| (*started, Some(*token)))
+            });
+        }
+        self.retain_running(|pid, started, token| identities.get(&pid) == Some(&(started, token)));
+        for row in processes {
+            let current = identities.get(&row.pid).map(|(_, token)| *token);
+            let network_rate = net.rates.get(&row.pid);
+            #[cfg(target_os = "windows")]
+            let available = net.has_fresh_data(MAX_FRAME_AGE)
+                && current.is_some()
+                && row.lifetime == current
+                && net.process_lifetimes.get(&row.pid).copied() == current
+                && network_rate.is_some();
+            #[cfg(target_os = "linux")]
+            let available = self.pid_estimate_available(row, net, current);
+            let available = available
+                && network_rate.is_none_or(|rate| {
+                    rate.download_bps.is_finite()
+                        && rate.upload_bps.is_finite()
+                        && rate.download_bps >= 0.0
+                        && rate.upload_bps >= 0.0
+                });
+            if available {
+                row.down_bps = Some(network_rate.map_or(0.0, |rate| rate.download_bps));
+                row.up_bps = Some(network_rate.map_or(0.0, |rate| rate.upload_bps));
+                let total = current.and_then(|token| self.get(row.pid, row.started_at, token));
+                row.downloaded_bytes = Some(total.map_or(0, |value| value.downloaded_bytes));
+                row.uploaded_bytes = Some(total.map_or(0, |value| value.uploaded_bytes));
+            }
+        }
+    }
+
     fn record_frame(
         &mut self,
         net: &NetworkFrame,
@@ -166,17 +226,13 @@ impl TrafficLedger {
     ) -> bool {
         row.lifetime.is_some()
             && row.lifetime == current
-            && net.has_fresh_data(Duration::from_secs(7))
+            && net.has_fresh_data(MAX_FRAME_AGE)
             && self.latest.is_some_and(|frame| {
                 frame.epoch == net.epoch
                     && frame.sequence == net.sequence
                     && frame.process_predates_interval(row.started_at)
             })
     }
-}
-
-fn traffic_identity(pid: u32) -> Option<u64> {
-    crate::process_details::process_lifetime(pid)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -225,8 +281,16 @@ impl AlertRuntime {
     }
 }
 
+/// Published together so the last point, leaders and current process list
+/// always describe one capture, including after a long stay in the tray.
+#[derive(Clone, Default)]
+pub struct LiveData {
+    pub snapshot: Arc<Snapshot>,
+    pub minute: Minute,
+}
+
 pub struct Collector {
-    pub snapshot: Arc<RwLock<Arc<Snapshot>>>,
+    pub live: Arc<RwLock<Arc<LiveData>>>,
     pub alerts: Arc<RwLock<Arc<AlertReport>>>,
     alert_config: Arc<RwLock<AlertPreferences>>,
     desktop_notifications: crate::desktop_notifications::DesktopNotifications,
@@ -244,8 +308,9 @@ impl Collector {
         traffic: Arc<Mutex<NetworkSample>>,
         recorder: crate::history::HistoryRecorder,
         alert_config: crate::alerts::AlertConfig,
+        on_update: impl Fn() + Send + 'static,
     ) -> Self {
-        let snapshot = Arc::new(RwLock::new(Arc::new(Snapshot::default())));
+        let live = Arc::new(RwLock::new(Arc::new(LiveData::default())));
         let interval_ms = Arc::new(AtomicU64::new(interval));
         let stop = Arc::new(AtomicBool::new(false));
         let pause_state = Arc::new(AtomicU64::new(0));
@@ -267,13 +332,21 @@ impl Collector {
             desktop: desktop_notifications.clone(),
             engine: crate::alerts::AlertEngine::default(),
         };
-        let shared_snapshot = Arc::clone(&snapshot);
+        let shared_snapshot = Arc::clone(&live);
         let shared_stop = Arc::clone(&stop);
         let shared_pause_state = Arc::clone(&pause_state);
         let shared_interval = Arc::clone(&interval_ms);
         thread::spawn(move || {
             run_collector(
-                shared_snapshot,
+                move |live| {
+                    let live = Arc::new(live);
+                    let previous = std::mem::replace(
+                        &mut *shared_snapshot.write().unwrap_or_else(|e| e.into_inner()),
+                        live,
+                    );
+                    drop(previous);
+                    on_update();
+                },
                 shared_interval,
                 shared_stop,
                 shared_pause_state,
@@ -284,7 +357,7 @@ impl Collector {
             worker_exited.store(true, Ordering::Release);
         });
         Self {
-            snapshot,
+            live,
             alerts,
             alert_config,
             desktop_notifications,
@@ -344,7 +417,7 @@ impl Drop for Collector {
 }
 
 fn run_collector(
-    output: Arc<RwLock<Arc<Snapshot>>>,
+    publish: impl Fn(LiveData),
     interval: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     pause_state: Arc<AtomicU64>,
@@ -359,9 +432,13 @@ fn run_collector(
         match System::new().and_then(|system| Networks::new().map(|net| (system, net))) {
             Ok(sources) => break sources,
             Err(error) => {
-                *output.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(Snapshot {
+                let snapshot = Arc::new(Snapshot {
                     process_status: format!("Ошибка инициализации sysinfo: {error}"),
                     ..Snapshot::default()
+                });
+                publish(LiveData {
+                    snapshot,
+                    ..Default::default()
                 });
                 thread::sleep(Duration::from_secs(1));
             }
@@ -388,6 +465,7 @@ fn run_collector(
     thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     networks.refresh(true);
     let mut clock = SamplingClock::new(Instant::now());
+    let mut minute = Minute::default();
     let mut traffic = TrafficLedger::new(cfg!(target_os = "windows"));
     #[cfg(target_os = "linux")]
     let mut drm = DrmSampler::new();
@@ -412,7 +490,7 @@ fn run_collector(
             let frames = state.take_frames();
             (state.clone(), frames)
         };
-        net.expire_if_stale(Duration::from_secs(7));
+        net.expire_if_stale(MAX_FRAME_AGE);
         #[cfg(target_os = "linux")]
         let pids = system
             .processes()
@@ -453,53 +531,14 @@ fn run_collector(
         }
         let process_status =
             details.sample(&mut processes, system.cpus().len(), timing.sample_seconds);
-        // Sample native identity after authoritative detail metadata. Query once
-        // per current row, rather than reopening every PID for every queued frame.
-        let identities: HashMap<_, _> = processes
-            .iter()
-            .filter_map(|row| {
-                let token = row.lifetime?;
-                (traffic_identity(row.pid) == Some(token))
-                    .then_some((row.pid, (row.started_at, token)))
-            })
-            .collect();
         // A frame's epoch/sequence is consumed once, including buffered frames
         // accumulated while GUI collection was paused or slower than capture.
-        for frame in &frames {
-            traffic.record_frame(frame, |pid| {
-                identities
-                    .get(&pid)
-                    .map(|(started, token)| (*started, Some(*token)))
-            });
-        }
-        traffic
-            .retain_running(|pid, started, token| identities.get(&pid) == Some(&(started, token)));
-        for row in &mut processes {
-            let current = identities.get(&row.pid).map(|(_, token)| *token);
-            let network_rate = net.rates.get(&row.pid);
-            #[cfg(target_os = "windows")]
-            let available = net.has_fresh_data(Duration::from_secs(7))
-                && current.is_some()
-                && row.lifetime == current
-                && net.process_lifetimes.get(&row.pid).copied() == current
-                && network_rate.is_some();
-            #[cfg(target_os = "linux")]
-            let available = traffic.pid_estimate_available(row, &net, current);
-            let available = available
-                && network_rate.is_none_or(|rate| {
-                    rate.download_bps.is_finite()
-                        && rate.upload_bps.is_finite()
-                        && rate.download_bps >= 0.0
-                        && rate.upload_bps >= 0.0
-                });
-            if available {
-                row.down_bps = Some(network_rate.map_or(0.0, |rate| rate.download_bps));
-                row.up_bps = Some(network_rate.map_or(0.0, |rate| rate.upload_bps));
-                let total = current.and_then(|token| traffic.get(row.pid, row.started_at, token));
-                row.downloaded_bytes = Some(total.map_or(0, |value| value.downloaded_bytes));
-                row.uploaded_bytes = Some(total.map_or(0, |value| value.uploaded_bytes));
-            }
-        }
+        traffic.apply(
+            &mut processes,
+            &net,
+            &frames,
+            crate::process_details::process_lifetime,
+        );
         #[cfg(target_os = "linux")]
         for row in &mut processes {
             if let Some(usage) = gpu
@@ -587,9 +626,13 @@ fn run_collector(
             updated_at: Some(captured_at),
         };
         alerts.record(&next, interval.load(Ordering::Relaxed));
+        minute.push(Sample::new(captured_at, &next));
         let next = Arc::new(next);
-        *output.write().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&next);
-        recorder.record(next);
+        recorder.record(Arc::clone(&next));
+        publish(LiveData {
+            snapshot: next,
+            minute: minute.clone(),
+        });
         let remaining =
             Duration::from_millis(interval.load(Ordering::Relaxed)).saturating_sub(tick.elapsed());
         let mut left = remaining;
@@ -604,7 +647,85 @@ fn run_collector(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::NetworkRate;
+    use crate::network::{CaptureState, NetworkRate};
+
+    #[test]
+    #[ignore = "manual timing, run with --ignored --nocapture"]
+    fn benchmark_idle_traffic_verification() {
+        let pid = std::process::id();
+        let lifetime = crate::process_details::process_lifetime(pid);
+        assert!(lifetime.is_some());
+        let mut rows = vec![
+            ProcessRow {
+                pid,
+                lifetime,
+                ..Default::default()
+            };
+            256
+        ];
+        let mut ledger = TrafficLedger::default();
+        let net = NetworkSample::default();
+        let frames = Default::default();
+        let mut elapsed = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            ledger.apply(
+                &mut rows,
+                std::hint::black_box(&net),
+                &frames,
+                crate::process_details::process_lifetime,
+            );
+            elapsed.push(start.elapsed());
+        }
+        elapsed.sort();
+        eprintln!(
+            "256 simulated rows (own PID), no traffic, median: {:?}",
+            elapsed[7]
+        );
+    }
+
+    #[test]
+    fn idle_traffic_skips_native_reads_only_when_no_verification_is_needed() {
+        let mut rows = [ProcessRow {
+            pid: 12,
+            started_at: 5,
+            lifetime: Some(33),
+            ..Default::default()
+        }];
+        let mut ledger = TrafficLedger::default();
+        let mut net = NetworkSample::default();
+        let frames = Default::default();
+        ledger.apply(&mut rows, &net, &frames, |_| panic!("idle native lookup"));
+        assert_eq!(rows[0].down_bps, None);
+        ledger
+            .totals
+            .insert((12, 5, 33), ProcessTrafficTotal::default());
+        ledger.apply(&mut rows, &net, &frames, |_| Some(34));
+        assert!(
+            ledger.totals.is_empty(),
+            "reused PID retained a stale total"
+        );
+        net.capture = CaptureState::Streaming(Instant::now());
+        let mut looked_up = false;
+        ledger.apply(&mut rows, &net, &frames, |_| {
+            looked_up = true;
+            None
+        });
+        assert!(looked_up);
+        assert_eq!(rows[0].down_bps, None);
+        let frame = frame(3, 1, 25.);
+        let pid = *frame.rates.keys().next().unwrap();
+        rows[0].pid = pid;
+        let buffered = [frame].into();
+        ledger.apply(&mut rows, &NetworkSample::default(), &buffered, |_| {
+            Some(33)
+        });
+        assert!(
+            ledger.get(pid, 5, 33).is_some(),
+            "unconsumed frame after disable"
+        );
+        assert_eq!(rows[0].down_bps, None);
+    }
 
     #[test]
     fn disabling_then_enabling_rules_between_samples_restarts_duration() {
@@ -635,7 +756,7 @@ mod tests {
             engine: AlertEngine::default(),
         };
         let collector = Collector {
-            snapshot: Arc::default(),
+            live: Arc::default(),
             alerts: Arc::clone(&output),
             alert_config: shared_config,
             desktop_notifications: desktop,
@@ -681,19 +802,32 @@ mod tests {
             dir.path().join("collector.sqlite3"),
             crate::history::types::HistoryConfig {
                 enabled: false,
-                retention_days: 1,
+                ..Default::default()
             },
         );
+        let (notify, wakeups) = std::sync::mpsc::channel();
         let collector = Collector::start(
             1000,
             Arc::new(Mutex::new(NetworkSample::default())),
             service.recorder(),
             crate::alerts::AlertConfig::default(),
+            move || {
+                let _ = notify.send(());
+            },
         );
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let snapshot = collector.snapshot.read().unwrap().clone();
+            wakeups
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("collector must notify on publication");
+            let live = collector.live.read().unwrap().clone();
+            let snapshot = &live.snapshot;
             if snapshot.sample_seconds > 0.0 {
+                assert!(live.minute.points().count() >= 2);
+                assert_eq!(
+                    live.minute.latest().unwrap().sampled_at,
+                    snapshot.sampled_at
+                );
                 let own = snapshot
                     .process_rows
                     .iter()
@@ -743,7 +877,6 @@ mod tests {
                 Instant::now() < deadline,
                 "collector did not publish two samples"
             );
-            thread::sleep(Duration::from_millis(25));
         }
         assert!(
             collector.alerts.read().unwrap().events.is_empty(),
@@ -804,7 +937,7 @@ mod tests {
     #[test]
     fn pause_and_resume_between_ticks_still_skip_the_interrupted_interval() {
         let collector = Collector {
-            snapshot: Arc::default(),
+            live: Arc::default(),
             alerts: Arc::default(),
             alert_config: Arc::new(RwLock::new(AlertPreferences {
                 revision: 0,
@@ -984,8 +1117,7 @@ mod tests {
         let mut net = NetworkSample::default();
         net.epoch = 1;
         net.sequence = 1;
-        net.is_available = true;
-        net.last_frame_at = Some(Instant::now());
+        net.capture = CaptureState::Streaming(Instant::now());
         assert!(ledger.pid_estimate_available(&row, &net, Some(100)));
         assert!(!ledger.pid_estimate_available(&row, &net, None));
         assert!(!ledger.pid_estimate_available(&row, &net, Some(101)));
@@ -998,7 +1130,7 @@ mod tests {
         net.epoch = 2;
         assert!(!ledger.pid_estimate_available(&row, &net, Some(100)));
         net.epoch = 1;
-        net.last_frame_at = Some(Instant::now() - Duration::from_secs(8));
+        net.capture = CaptureState::Streaming(Instant::now() - Duration::from_secs(8));
         assert!(!ledger.pid_estimate_available(&row, &net, Some(100)));
     }
 

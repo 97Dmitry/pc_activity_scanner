@@ -1,5 +1,5 @@
 //! Query orchestration and historical presentation. No database or sampling access.
-use super::{ACCENT, MUTED, RAM};
+use super::{ACCENT, AMBER, MUTED};
 use crate::history::{HistoryService, types::*};
 use crate::history_export::export_history;
 use crate::metrics::MetricKind;
@@ -12,15 +12,13 @@ use std::time::{Duration, Instant};
 
 mod resource;
 mod workspace;
-use resource::{Metric, Ranking};
+use resource::Ranking;
 
-pub const GPU: egui::Color32 = super::COLORS[1];
-pub const NETWORK: egui::Color32 = egui::Color32::from_rgb(95, 211, 163);
 const APP_COLORS: [egui::Color32; MAX_COMPARISON_APPS] = [
     ACCENT,
-    GPU,
+    super::COLORS[1],
     super::COLORS[2],
-    RAM,
+    AMBER,
     egui::Color32::from_rgb(252, 139, 160),
     egui::Color32::from_rgb(106, 222, 247),
     egui::Color32::from_rgb(211, 229, 126),
@@ -70,7 +68,7 @@ impl Metric {
 }
 #[derive(Clone, PartialEq, Eq)]
 struct QueryIntent {
-    cpu_leaders: bool,
+    leaders_by: Option<Metric>,
     seconds: i64,
     end: Option<i64>,
     mode: HistoryMode,
@@ -92,19 +90,23 @@ pub struct HistoryUi {
     range_edit: Option<[String; 2]>,
     hidden: Vec<i64>,
     last_request: Option<Instant>,
+    completed_request: u64,
     pickers: [workspace::Picker; 2],
     show_chart: [bool; 2],
     manual: [bool; 2],
     detailed_comparison: bool,
     selected: Option<i64>,
+    pending_app: Option<String>,
     compare: Vec<i64>,
     // Only identity survives a window change, never a previous measurement.
     compare_labels: Vec<ApplicationSummary>,
+    auto_metric: Metric,
     metric: Metric,
     details: bool,
     export: Option<mpsc::Receiver<Result<std::path::PathBuf, String>>>,
     pub feedback: Option<String>,
     pub diagnostics_requested: bool,
+    pub application_requested: bool,
     pub diagnostic_error: Option<String>,
 }
 impl Default for HistoryUi {
@@ -124,18 +126,22 @@ impl Default for HistoryUi {
             range_edit: None,
             hidden: Vec::new(),
             last_request: None,
+            completed_request: 0,
             pickers: Default::default(),
             show_chart: [false; 2],
             manual: [false; 2],
             detailed_comparison: false,
             selected: None,
+            pending_app: None,
             compare: Vec::new(),
             compare_labels: Vec::new(),
+            auto_metric: Metric::Cpu,
             metric: Metric::Cpu,
             details: false,
             export: None,
             feedback: None,
             diagnostics_requested: false,
+            application_requested: false,
             diagnostic_error: None,
         }
     }
@@ -144,6 +150,7 @@ impl HistoryUi {
     /// Sidebar navigation always opens a summary. Retain the manual list and
     /// filters for the next drill-down, but do not request their series here.
     pub fn landing(&mut self, mode: HistoryMode) {
+        self.pending_app = None;
         let index = usize::from(mode == HistoryMode::Compare);
         self.manual[index] = false;
         self.show_chart[index] = false;
@@ -156,17 +163,27 @@ impl HistoryUi {
         self.details = false;
         self.range_edit = None;
     }
-    pub fn explore(&mut self, resource: usize, at: Option<i64>) {
+    pub fn explore(&mut self, resource: Metric, at: Option<i64>) {
+        self.pending_app = None;
         self.manual[0] = true;
         self.selected = None;
         self.show_chart[0] = false;
-        self.pickers[0] = workspace::Picker::new(Metric::ALL[resource]);
-        self.end = at.map(|t| t.div_euclid(30) * 30 + 60);
+        self.metric = resource;
+        self.pickers[0] = workspace::Picker::for_window(resource, at.is_some());
+        self.end = at.map(|t| focus_end(t, chrono::Utc::now().timestamp()));
+        self.range_edit = None;
+        self.pending_zoom = None;
+        self.hidden.clear();
         self.draft = None;
         self.details = false;
         self.seconds = if at.is_some() { 120 } else { 900 };
         self.undo.clear();
+        self.displayed = None;
         self.invalidate();
+    }
+    pub fn explore_application(&mut self, metric: Metric, row: &crate::model::ProcessRow) {
+        self.explore(metric, None);
+        self.pending_app = Some(application_key(&row.name, &row.executable));
     }
     pub fn invalidate(&mut self) {
         self.last_request = None;
@@ -178,6 +195,7 @@ impl HistoryUi {
         self.undo.push((self.seconds, self.end));
     }
     pub fn cleared(&mut self) {
+        self.pending_app = None;
         self.manual = [false; 2];
         self.detailed_comparison = false;
         self.show_chart = [false; 2];
@@ -196,21 +214,15 @@ impl HistoryUi {
             HistoryMode::Compare => Vec::new(),
         };
         let intent = QueryIntent {
-            cpu_leaders: mode == HistoryMode::Compare && !self.manual[1],
+            leaders_by: (mode == HistoryMode::Compare && !self.manual[1])
+                .then_some(self.auto_metric),
             seconds: self.seconds,
             end: self.end,
             mode,
             ids,
         };
         self.set_intent(intent.clone());
-        let refresh = self.last_request.is_none()
-            || (self
-                .end
-                .is_none_or(|end| end >= chrono::Utc::now().timestamp() - BUCKET_SECONDS)
-                && self
-                    .last_request
-                    .is_some_and(|t| t.elapsed() >= Duration::from_secs(15)));
-        if !refresh {
+        if self.last_request.is_some() && self.refresh_delay() != Some(Duration::ZERO) {
             return;
         }
         let (from, to) = bucket_window(
@@ -222,7 +234,7 @@ impl HistoryUi {
             from,
             to,
             application_ids: intent.ids,
-            cpu_leaders: intent.cpu_leaders,
+            leaders_by: intent.leaders_by,
         };
         if service.request(query.clone()) {
             self.requested_query = query;
@@ -231,6 +243,17 @@ impl HistoryUi {
             self.last_request = None;
         }
     }
+    fn refresh_delay(&self) -> Option<Duration> {
+        if self.completed_request != self.requested_query.request_id
+            || self
+                .end
+                .is_some_and(|end| end < chrono::Utc::now().timestamp() - BUCKET_SECONDS)
+        {
+            return None;
+        }
+        Some(Duration::from_secs(15).saturating_sub(self.last_request?.elapsed()))
+    }
+
     fn set_intent(&mut self, intent: QueryIntent) {
         if self.intent.as_ref() != Some(&intent) {
             if self
@@ -254,15 +277,41 @@ impl HistoryUi {
         }
     }
     fn accept_view(&mut self, view: Arc<HistoryView>) {
-        if self.last_request.is_some()
-            && view.request_id == self.requested_query.request_id
-            && view.status.ready
-            && view.query_error.is_none()
+        if self.last_request.is_none()
+            || view.request_id != self.requested_query.request_id
+            || view.request_id == self.completed_request
+            || !view.status.ready
         {
+            return;
+        }
+        // Start the refresh interval on completion. Even a slow query must be
+        // displayed before an automatic refresh can supersede its request id.
+        self.completed_request = view.request_id;
+        self.last_request = Some(Instant::now());
+        if view.query_error.is_none() {
             self.query = self.requested_query.clone();
+            if let Some(key) = self.pending_app.take() {
+                self.selected = view
+                    .data
+                    .applications
+                    .iter()
+                    .find(|app| application_key(&app.name, &app.executable) == key)
+                    .map(|app| app.id);
+                self.show_chart[0] = self.selected.is_some();
+                if self.show_chart[0] {
+                    // Resolve the stable application id only from this window's ranking.
+                    self.invalidate();
+                } else {
+                    self.feedback = Some("Приложение не найдено за последние 15 минут. История показывает завершённые интервалы по 30 секунд.".into());
+                }
+            }
             self.displayed = Some(view);
         }
     }
+    pub fn exporting(&self) -> bool {
+        self.export.is_some()
+    }
+
     pub fn poll_export(&mut self) {
         if let Some(rx) = &self.export {
             match rx.try_recv() {
@@ -286,7 +335,6 @@ impl HistoryUi {
         }
     }
     pub fn show(&mut self, ui: &mut egui::Ui, service: &HistoryService, mode: HistoryMode) {
-        self.poll_export();
         let comparing = mode == HistoryMode::Compare;
         let index = usize::from(comparing);
         if self.manual[index]
@@ -319,6 +367,7 @@ impl HistoryUi {
             }
             self.draft = None;
             self.details = false;
+            self.pending_app = None;
             if !comparing {
                 self.selected = None;
             }
@@ -327,6 +376,15 @@ impl HistoryUi {
         self.request(service, mode);
         let latest = service.view();
         self.accept_view(Arc::clone(&latest));
+        if latest.status.ready || latest.status.error.is_none() {
+            if let Some(delay) = self.refresh_delay() {
+                ui.ctx().request_repaint_after(delay);
+            } else if self.last_request.is_none()
+                || self.completed_request != self.requested_query.request_id
+            {
+                ui.ctx().request_repaint_after(Duration::from_millis(75));
+            }
+        }
         let displayed = self.displayed.clone();
         let matching = displayed.is_some();
         let series_ready = self.series_ready(mode);
@@ -391,17 +449,19 @@ impl HistoryUi {
                     let (tx, rx) = mpsc::sync_channel(1);
                     let query = self.query.clone();
                     let view = Arc::clone(view);
+                    let ctx = ui.ctx().clone();
                     std::thread::spawn(move || {
                         let _ = tx.send(export_history(&query, &view));
+                        ctx.request_repaint();
                     });
                     self.export = Some(rx);
                 }
             });
         });
         ui.add_space(8.0);
-        if latest.status.error.is_some() {
+        if latest.status.warning() {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(RAM, "Не все измерения истории доступны");
+                ui.colored_label(AMBER, "Не все измерения истории доступны");
                 if ui.small_button("Подробнее").clicked() {
                     self.diagnostics_requested = true;
                 }
@@ -413,10 +473,12 @@ impl HistoryUi {
             ui.label("Устраните указанную проблему и перезапустите приложение. Текущие измерения доступны на вкладке «Процессы».");
             return;
         }
-        if latest.request_id == self.requested_query.request_id && latest.query_error.is_some() {
+        let request_failed =
+            latest.request_id == self.requested_query.request_id && latest.query_error.is_some();
+        if request_failed {
             ui.horizontal_wrapped(|ui| {
-                ui.colored_label(RAM, "Не удалось обновить выбранный период");
-                if matching && !series_ready && ui.button("Повторить").clicked() {
+                ui.colored_label(AMBER, "Не удалось обновить выбранный период");
+                if ui.button("Повторить").clicked() {
                     self.invalidate();
                 }
                 if ui.small_button("Подробнее").clicked() {
@@ -424,17 +486,11 @@ impl HistoryUi {
                 }
             });
         }
-        if !matching
-            && latest.request_id == self.requested_query.request_id
-            && latest.query_error.is_some()
-            && latest.status.ready
-        {
+        let needs_series = self.show_chart[index] || (comparing && !self.manual[1]);
+        if request_failed && (!matching || (needs_series && !series_ready)) {
             ui.label(
                 "Не удалось загрузить выбранный период. Измените период или повторите запрос.",
             );
-            if ui.button("Повторить").clicked() {
-                self.invalidate();
-            }
             return;
         }
         if !matching || !latest.status.ready {
@@ -447,7 +503,7 @@ impl HistoryUi {
         if view.data.systems.is_empty() && view.data.applications.is_empty() {
             ui.add_space(28.0);
             ui.heading("В этом периоде нет измерений");
-            ui.label(if view.status.enabled { "История появляется во время работы приложения. Выберите другой период или дождитесь записи первого интервала." } else { "Запись выключена. Сохранённые периоды доступны; включить запись можно в настройках." });
+            ui.label(if latest.status.enabled { "История появляется во время работы приложения. Выберите другой период или дождитесь записи первого интервала." } else { "Запись выключена. Сохранённые периоды доступны; включить запись можно в настройках." });
             return;
         }
         if !self.manual[index] || (comparing && self.show_chart[1] && !self.detailed_comparison) {
@@ -475,7 +531,7 @@ struct ChartLine<'a> {
     points: &'a [HistoryPoint],
     color: egui::Color32,
 }
-fn time(timestamp: i64, pattern: &str) -> String {
+pub(crate) fn time(timestamp: i64, pattern: &str) -> String {
     DateTime::from_timestamp(timestamp, 0)
         .map(|dt| dt.with_timezone(&Local).format(pattern).to_string())
         .unwrap_or_else(|| "—".into())
@@ -494,6 +550,12 @@ fn duration(seconds: f64) -> String {
 fn bucket_window(end: i64, seconds: i64) -> (i64, i64) {
     let to = end.div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS;
     (to - seconds, to)
+}
+// Include the selected sample's bucket even if still being recorded. Do not
+// append a completely future bucket at the right edge of the live plot.
+fn focus_end(sample: i64, now: i64) -> i64 {
+    let end_of_bucket = |t: i64| (t.div_euclid(BUCKET_SECONDS) + 1) * BUCKET_SECONDS;
+    (end_of_bucket(sample) + BUCKET_SECONDS).min(end_of_bucket(now.max(sample)))
 }
 fn zoom_window(start: i64, end: i64) -> (i64, i64) {
     let from = start.min(end).div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS;
@@ -580,7 +642,10 @@ fn axis_max(metric: Metric, values: impl Iterator<Item = f64>) -> f64 {
 }
 fn hovered_point(points: &[HistoryPoint], cursor_time: i64) -> Option<&HistoryPoint> {
     let bucket = cursor_time.div_euclid(BUCKET_SECONDS) * BUCKET_SECONDS;
-    points.iter().find(|point| point.timestamp == bucket)
+    points
+        .binary_search_by_key(&bucket, |point| point.timestamp)
+        .ok()
+        .map(|i| &points[i])
 }
 fn axis_time_format(span: i64) -> &'static str {
     if span > 86400 {
@@ -774,7 +839,7 @@ fn plot(
                 egui::Align2::CENTER_TOP
             },
             time(
-                query.from + (span * fraction as f64) as i64,
+                query.from + (span * tick as f64 / tick_count as f64).round() as i64,
                 axis_time_format(query.to - query.from),
             ),
             egui::FontId::proportional(14.0),
@@ -1035,6 +1100,135 @@ fn extra_metrics(
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "manual timing, run with --ignored --nocapture"]
+    fn benchmark_unchanged_comparison_picker() {
+        let ctx = egui::Context::default();
+        super::super::configure(&ctx);
+        let data = HistoryData {
+            applications: (1..=4_000)
+                .map(|id| ApplicationSummary {
+                    id,
+                    name: format!("app-{id}"),
+                    executable: format!("/path/to/app-{id}"),
+                    cpu_observed_secs: 30.,
+                    cpu_seconds: Some((id * 673 % 997) as f64 / 100.),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut history = HistoryUi::default();
+        let mut elapsed = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1190., 680.),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                history.workspace(ui, &data, HistoryMode::Compare)
+            });
+            elapsed.push(start.elapsed());
+            output.textures_delta.clear();
+        }
+        elapsed.sort();
+        eprintln!(
+            "4,000 unchanged choices, median picker frame: {:?}",
+            elapsed[7]
+        );
+    }
+
+    #[test]
+    fn slow_refresh_waits_for_completion_and_never_relabels_automatic_leaders() {
+        let mut history = HistoryUi {
+            last_request: Some(Instant::now() - Duration::from_secs(20)),
+            requested_query: HistoryQuery {
+                request_id: 7,
+                leaders_by: Some(Metric::Ram),
+                ..Default::default()
+            },
+            auto_metric: Metric::Ram,
+            ..Default::default()
+        };
+        assert_eq!(history.refresh_delay(), None);
+        assert!(!history.series_ready(HistoryMode::Compare));
+        history.accept_view(Arc::new(HistoryView {
+            request_id: 7,
+            status: HistoryStatus {
+                ready: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        assert!(history.series_ready(HistoryMode::Compare));
+        assert!(history.refresh_delay().unwrap() > Duration::ZERO);
+        history.auto_metric = Metric::Gpu;
+        assert!(!history.series_ready(HistoryMode::Compare));
+        assert!(!history.series_ready(HistoryMode::Applications));
+        history.last_request = Some(Instant::now() - Duration::from_secs(20));
+        assert_eq!(history.refresh_delay(), Some(Duration::ZERO));
+        history.end = Some(100);
+        assert_eq!(history.refresh_delay(), None);
+    }
+
+    #[test]
+    fn opening_process_history_only_matches_the_requested_application_in_a_new_result() {
+        let process = crate::model::ProcessRow {
+            name: "same".into(),
+            executable: "/bin/right".into(),
+            ..Default::default()
+        };
+        let view = |request_id, path: &str| {
+            Arc::new(HistoryView {
+                request_id,
+                status: HistoryStatus {
+                    ready: true,
+                    ..Default::default()
+                },
+                data: Arc::new(HistoryData {
+                    applications: vec![
+                        ApplicationSummary {
+                            id: 1,
+                            name: "same".into(),
+                            ..Default::default()
+                        },
+                        ApplicationSummary {
+                            id: 2,
+                            name: "same".into(),
+                            executable: path.into(),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let mut history = HistoryUi::default();
+        history.explore_application(Metric::Read, &process);
+        history.requested_query.request_id = 2;
+        history.last_request = Some(Instant::now());
+        history.accept_view(view(1, "/bin/right"));
+        assert!(history.pending_app.is_some());
+        assert!(history.selected.is_none());
+        history.accept_view(view(2, "/bin/wrong"));
+        assert!(history.selected.is_none());
+        assert!(history.feedback.is_some());
+        history.explore_application(Metric::Read, &process);
+        history.requested_query.request_id = 3;
+        history.last_request = Some(Instant::now());
+        history.accept_view(view(3, "/bin/right"));
+        assert_eq!(history.selected, Some(2));
+        assert_eq!(history.metric, Metric::Read);
+        assert!(history.show_chart[0]);
+        assert!(history.last_request.is_none());
+        assert!(!history.series_ready(HistoryMode::Applications));
+    }
+
+    #[test]
     fn refresh_keeps_displayed_query_and_snapshot_until_matching_result_arrives() {
         let mut history = HistoryUi {
             last_request: Some(Instant::now()),
@@ -1045,7 +1239,7 @@ mod tests {
             from: 0,
             to: 900,
             application_ids: vec![],
-            cpu_leaders: false,
+            leaders_by: None,
         };
         history.accept_view(Arc::new(HistoryView {
             request_id: 1,
@@ -1060,7 +1254,7 @@ mod tests {
             from: 30,
             to: 930,
             application_ids: vec![],
-            cpu_leaders: false,
+            leaders_by: None,
         };
         history.accept_view(Arc::new(HistoryView {
             request_id: 1,
@@ -1267,7 +1461,7 @@ mod tests {
     #[test]
     fn history_selection_reuses_list_but_blocks_previous_series_and_csv() {
         let mut intent = QueryIntent {
-            cpu_leaders: false,
+            leaders_by: None,
             seconds: 900,
             end: None,
             mode: HistoryMode::Applications,
@@ -1298,7 +1492,7 @@ mod tests {
     #[test]
     fn comparison_picker_stays_available_during_consecutive_selections() {
         let mut intent = QueryIntent {
-            cpu_leaders: false,
+            leaders_by: None,
             seconds: 900,
             end: None,
             mode: HistoryMode::Compare,
@@ -1325,7 +1519,7 @@ mod tests {
     #[test]
     fn changed_window_or_mode_discards_cached_data_and_rejects_old_results() {
         let initial = QueryIntent {
-            cpu_leaders: false,
+            leaders_by: None,
             seconds: 900,
             end: None,
             mode: HistoryMode::Applications,
@@ -1629,6 +1823,16 @@ mod tests {
         assert!(hovered_point(&points, 60).is_none());
         assert_eq!(hovered_point(&points, 90).unwrap().timestamp, 90);
     }
+    #[test]
+    fn focused_window_includes_the_sample_but_no_wholly_future_bucket() {
+        for (sample, now, expected) in [(0, 100, 60), (30, 59, 60), (29, 30, 60), (60, 59, 90)] {
+            let end = focus_end(sample, now);
+            assert_eq!(end, expected);
+            let (from, to) = bucket_window(end, 120);
+            assert!((from..to).contains(&sample));
+        }
+    }
+
     #[test]
     fn query_windows_cover_exact_ranges_with_no_partial_right_bucket() {
         for seconds in [300, 900, 1800, 3600, 21600, 43200, 86400] {

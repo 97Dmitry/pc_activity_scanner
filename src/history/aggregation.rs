@@ -1,5 +1,6 @@
+use super::types::application_key;
 use crate::metrics::{Measurements, MetricKind};
-use crate::model::{ProcessRow, Snapshot};
+use crate::model::Snapshot;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Debug, Default)]
@@ -61,12 +62,14 @@ pub(super) struct Bucket {
     pub devices: HashMap<String, DeviceMetric>,
 }
 
-type ProcessIdentity = (u32, u64, Option<u64>);
+type ProcessIdentity = (u32, u64, u64);
 type TrafficCounters = (Option<u64>, Option<u64>);
 
 #[derive(Default)]
 pub(super) struct Aggregator {
     buckets: BTreeMap<i64, Bucket>,
+    /// One contiguous observation may span two partial buckets.
+    pub intervals: u64,
     baselines: HashMap<ProcessIdentity, TrafficCounters>,
     devices: std::collections::HashSet<String>,
     last_timestamp: Option<i64>,
@@ -119,20 +122,25 @@ impl Aggregator {
         );
         let mut groups: HashMap<String, Observation> = HashMap::new();
         for row in &sample.process_rows {
-            let identity = (row.pid, row.started_at, row.lifetime);
-            self.baselines
-                .insert(identity, (row.downloaded_bytes, row.uploaded_bytes));
+            // Two missing creation tokens cannot establish continuity, even if
+            // the OS returned the same PID and whole-second start time twice.
+            let baseline = row.lifetime.and_then(|token| {
+                let identity = (row.pid, row.started_at, token);
+                self.baselines
+                    .insert(identity, (row.downloaded_bytes, row.uploaded_bytes));
+                previous.get(&identity)
+            });
             if !contiguous {
                 continue;
             }
-            let delta = previous.get(&identity).and_then(|(down, up)| {
+            let delta = baseline.and_then(|(down, up)| {
                 Some((
                     row.downloaded_bytes?.checked_sub((*down)?)? as f64,
                     row.uploaded_bytes?.checked_sub((*up)?)? as f64,
                 ))
             });
             let group = groups
-                .entry(application_key(row))
+                .entry(application_key(&row.name, &row.executable))
                 .or_insert_with(|| Observation {
                     name: row.name.clone(),
                     executable: row.executable.clone(),
@@ -140,7 +148,7 @@ impl Aggregator {
                     ram: Some(0),
                     gpu: Some(0.0),
                     network: Some((0.0, 0.0)),
-                    extra: if previous.contains_key(&identity) {
+                    extra: if baseline.is_some() {
                         row.metrics.clone()
                     } else {
                         Default::default()
@@ -151,7 +159,7 @@ impl Aggregator {
                 group.first_extra = false;
             } else {
                 group.extra.retain(|kind, total| {
-                    previous.contains_key(&identity)
+                    baseline.is_some()
                         && row.metrics.get(kind).is_some_and(|value| {
                             if value.is_finite() && *value >= 0.0 {
                                 *total += value;
@@ -183,6 +191,7 @@ impl Aggregator {
             return overlapping;
         }
         self.high_water = Some(end);
+        self.intervals += 1;
         // Sum the measured applications at each tick, never their independent peaks.
         let mut extra = Measurements::default();
         for kind in [MetricKind::IoRead, MetricKind::IoWrite] {
@@ -252,6 +261,7 @@ impl Aggregator {
         false
     }
     pub fn take(&mut self) -> Vec<Bucket> {
+        self.intervals = 0;
         std::mem::take(&mut self.buckets).into_values().collect()
     }
     pub fn break_continuity(&mut self) {
@@ -259,9 +269,6 @@ impl Aggregator {
         self.devices.clear();
         self.last_timestamp = None;
         self.timeline_end = None;
-    }
-    pub fn reset(&mut self) {
-        *self = Self::with_high_water(self.high_water);
     }
 }
 
@@ -308,20 +315,10 @@ fn finite(value: f64) -> f64 {
         0.0
     }
 }
-fn application_key(row: &ProcessRow) -> String {
-    let (kind, value) = if row.executable.is_empty() {
-        ("name", &row.name)
-    } else {
-        ("path", &row.executable)
-    };
-    #[cfg(target_os = "windows")]
-    let value = value.to_lowercase();
-    format!("{kind}:{value}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ProcessRow;
 
     fn process(
         pid: u32,
@@ -334,6 +331,7 @@ mod tests {
         ProcessRow {
             pid,
             started_at,
+            lifetime: Some(100 + u64::from(pid)),
             name: "worker".into(),
             executable: path.into(),
             cpu_pct: Some(cpu),
@@ -354,6 +352,25 @@ mod tests {
             interface_count: 1,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn missing_native_token_breaks_traffic_and_supplementary_baselines() {
+        let mut a = Aggregator::default();
+        for (at, token) in [Some(77), None, None, Some(77), Some(77)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut row = process(1, 1, "/a", 0., 100, Some(at as u64 * 10));
+            row.lifetime = token;
+            row.metrics.insert(MetricKind::IoRead, 5.);
+            a.record(&sample(at as i64, 1., vec![row]));
+        }
+        let buckets = a.take();
+        let m = &buckets[0].applications.values().next().unwrap().metric;
+        assert_eq!((m.network_seconds, m.down), (1., 10.));
+        assert_eq!(m.extra[&MetricKind::IoRead].seconds, 1.);
+        assert_eq!(m.ram_seconds, 4.);
     }
 
     #[test]

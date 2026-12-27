@@ -6,8 +6,11 @@
   opens five aligned CPU, RAM, GPU, network and process I/O plots above a
   multi-resource app table. Default to the last hour. Never fill missing
   measurements with zeros. [Compare](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=52-10695)
-  automatically plots up to four applications by measured CPU time in the same
-  query, with matching colours and relative bars in each metric column.
+  automatically plots up to four measured leaders from the same query. Rank
+  by CPU time by default, optionally by resident byte-seconds, mean GPU load,
+  directional or combined network bytes, or read/write bytes. Use matching
+  series colours and relative bars in each metric column. Flag partial coverage
+  per value. A metric cell opens that application's chart for the same resource.
   Both views work without selection at 960×600 and 1440×900. Keep advanced
   analysis and custom comparison optional, with a return to automatic mode.
   In the manual tables keep search (Ctrl+F),
@@ -29,8 +32,9 @@
   native or fixed units, auto/fixed limits, step, smoothing, follow, colours,
   fill, crosshair and legend. Save validated per-resource preferences. Never
   smooth across gaps or replace measured peaks and totals with display values.
-- Overview cards select the trace and link to history; processes expose
-  filters and columns; sensor trends compare like units only.
+  Offer peak navigation from recorded CPU, RAM and I/O peaks of visible series.
+- Keep resource colours consistent across screens. Sensor trends compare like
+  units only. Keep pause/resume available on every screen.
 - [Settings](https://www.figma.com/design/tFi7I9A13clA93TxwIKqTC?node-id=34-4825)
   groups common controls by purpose with a short explanation next to each.
   Separate general, startup, recording, traffic and notifications with tabs;
@@ -43,8 +47,13 @@
   at 1440×900. At 960×600 keep all destinations reachable via a compact rail,
   with scrolling for wide tables and long content.
 - Overview shows live CPU, GPU, memory and network cards, one minute of the
-  selected resource and its four top processes independent of process filters.
-  Missing GPU readings are unknown; gaps and pauses must not be interpolated.
+  selected resource and up to four measured leaders independent of process
+  filters. Support separate RX and TX traces. Hover shows the time, value and
+  leaders from one sample. Clicking the trace opens two minutes of application
+  history around that sample, at 30-second resolution. Clicking a leader
+  selects only the matching live process lifetime. The Processes shortcut
+  sorts by the corresponding resource without changing saved columns.
+  Missing readings are unknown; gaps and pauses must not be interpolated.
 - Keep detailed metrics, history navigation/export, comparison selection,
   sensor freshness, alerts, diagnostics, pause and quit accessible. History
   groups resource charts with app activity. Only offer supported time ranges.
@@ -80,7 +89,21 @@ Process lifetime identities use native creation time, with no elevation.
 ## User scenarios and acceptance criteria
 
 1. **Live overview.** Open the app and see total CPU, used/total memory, total RX/TX rate and a sorted process table. The UI must remain responsive while sampling runs in worker threads.
-2. **Explore usage.** Search original process names, paths and PIDs before grouping same-name matches. Grouping by name is enabled at startup and after resetting filters. Apply activity/network/CPU/RAM thresholds to the resulting rows or groups. Default columns include name, PID, CPU, RAM, GPU and network rates. Offer individual columns including I/O, memory details and session totals. Same-name groups expand to members. The separate tree mode uses verified parent lifetimes; filtered or exited parents are not reinserted. Expanded CSV rows carry row_kind/depth and must not be double-summed. Sort by clicking any metric header and flip direction by clicking again. Export exactly the visible, sorted results to CSV without spreadsheet formula injection or overwriting existing files. Reuse filtered/sorted rows until the snapshot or view inputs change.
+2. **Explore usage.** Ctrl+F focuses search. Match original names, paths and
+   PIDs before grouping same-name matches. Group by name on startup. Apply
+   activity/network/CPU/RAM thresholds to the resulting rows or groups. Show
+   removable filters; clearing thresholds preserves the query and list mode.
+   Default columns include name, PID, CPU, RAM, GPU and network rates. Persist
+   column choices, including optional I/O, memory details and session totals.
+   Pin name and visible PID during horizontal scrolling. The process panel
+   exposes path, metrics, verified parent, connections and application history.
+   Same-name groups expand to members. The separate tree mode uses verified
+   parent lifetimes; filtered or exited parents are not reinserted. Expanded
+   CSV rows carry row_kind/depth and must not be double-summed. Sort by clicking
+   any metric header and flip direction by clicking again. Export exactly the
+   visible, sorted results to CSV without spreadsheet formula injection or
+   overwriting existing files. Reuse filtered/sorted rows until the snapshot
+   or view inputs change.
 3. **Close-to-tray.** Settings include `close_to_tray`; if a tray is available, a close request hides the window without terminating sampling. The tray menu allows restoring the window or quitting explicitly. If the tray cannot initialize, closing terminates normally and the settings page explains why.
    Honor `start_hidden` only when the tray is available.
    A left double-click on this application's icon hides a visible, non-minimized
@@ -88,15 +111,33 @@ Process lifetime identities use native creation time, with no elevation.
    or minimized window is restored and focused. Use native Windows double-clicks;
    Linux StatusNotifier hosts must deliver two primary activations within 500 ms,
    consumed as a pair. A single activation never toggles. Right-click retains
-   the menu; explicit Quit takes precedence over toggling.
+   the menu; explicit Quit takes precedence over toggling. Events must wake
+   hidden-window logic even when sampling is paused.
 4. **Opt-in privileged network sampling.** Installing NetHogs is optional. Enabling it may open the system Polkit dialog; cancelling leaves metric unavailable and shows a diagnostic. A child monitor must be stopped when disabled or when exiting. No shell command interpolation.
-5. **Configuration.** Settings persist in the user's OS configuration directory as JSON. Replacement uses a unique temporary file in the same directory and preserves the previous file until replacement succeeds. Invalid polling intervals normalize to a safe default. GUI supports 1, 2, 5 seconds.
-6. **Predictable resource accounting.** Consume every queued NetHogs frame once, even when process polling is slower than its two-second capture period. Bound the pending queue at 256 frames; discard oldest frames on overflow and report the gap in metric status. Key totals by `(pid, UTC start, native creation token)` so same-second PID reuse cannot inherit session totals. NetHogs itself supplies only PID estimates: require a current exact lifetime and birth before the entire actual frame; young/unverified processes remain unknown. The short live chart has at most 120 samples. Persistent history uses 30-second weighted-average/peak buckets in a local SQLite database, independently of GUI repainting. Pause halts CPU/process collection; NetHogs/NVIDIA continue independently. On resume, global network speed uses the actual interval including the pause. Stopping NetHogs must not wait for helper exit on the GUI thread; callbacks from an old session cannot overwrite a newer session.
+5. **Configuration.** A background writer coalesces JSON preferences in the
+   user's OS configuration directory. Replacement uses a unique temporary file
+   in the same directory and preserves the previous file until replacement
+   succeeds. Invalid polling intervals normalize to a safe default. GUI supports
+   1, 2, 5 seconds. Missing policy with existing history or unreadable settings
+   block recording, expiry and clear. Explicit recovery backs up an existing
+   file, leaves recording disabled and applies seven-day retention.
+6. **Predictable resource accounting.** Consume every queued NetHogs frame once, even when process polling is slower than its two-second capture period. Bound the pending queue at 256 frames; discard oldest frames on overflow and report the gap in metric status. Key totals by `(pid, UTC start, native creation token)` so same-second PID reuse cannot inherit session totals. NetHogs itself supplies only PID estimates: require a current exact lifetime and birth before the entire actual frame; young/unverified processes remain unknown. The collector retains at most 61 live samples spanning one minute. Persistent history uses 30-second weighted-average/peak buckets in a local SQLite database, independently of GUI repainting. Pause halts CPU/process collection; NetHogs/NVIDIA continue independently. On resume, global network speed uses the actual interval including the pause. Stopping NetHogs must not wait for helper exit on the GUI thread; callbacks from an old session cannot overwrite a newer session.
 7. **No silent platform claims.** When the OS or driver does not provide a signal, show `—` plus a status explanation. Never derive per-PID network traffic from system-wide network traffic.
 8. **Delivery.** GitHub Actions on each push to `main` runs formatting, lint, unit tests and builds on Windows and Linux with Rust 1.95.0. Linux also checks window startup/resizing with Xvfb. Normal pushes do not publish releases. Version tags matching Cargo.toml/Cargo.lock and a commit on main publish a numbered Latest release only after both builds pass, with release notes, ready-to-run Windows/Linux archives, standalone binaries and SHA256 checksums.
 
 9. **Historical analysis.** History and Compare support 5/15/30-minute, 1/6/12/24-hour and weekly ranges, previous/next/Now navigation, application search/ranking and selected-application detail. Include exited apps. Compare up to eight apps. Render local time axes, hover values and missing-data gaps. Show observed coverage, not just the requested duration.
-10. **History durability.** Capture on the collector thread through a bounded nonblocking recorder channel into a single SQLite worker, including hidden-window use. Initial/resume samples reset continuity. Use executable identity and per-lifetime network counter deltas; unknown/reset/gap counters must not be charged as real zero or double-integrated. Keep live monitoring usable after storage failures. Enforce schema ownership/version checks and a 512-MiB main-database page limit. Preserve committed history across restart; orderly shutdown flushes a partial bucket with bounded waiting, crashes may lose the uncommitted bucket.
+10. **History durability.** Capture on the collector thread through a bounded
+    nonblocking recorder channel into a single SQLite worker, including hidden
+    use. Initial/resume samples reset continuity. Changing retention or unrelated
+    settings preserves it. Persist recording changes after worker acknowledgement.
+    Use executable identity and per-lifetime network counter deltas; unknown,
+    reset or interrupted counters must not be charged as zero or counted twice.
+    Keep live monitoring usable after storage failures. Retry a failed batch
+    at most twice, verify ambiguous commits and report lost intervals separately
+    from queue drops. Expire data atomically. Enforce schema ownership/version
+    checks and a 512-MiB main-database page limit. Preserve committed history
+    across restart; orderly shutdown flushes with bounded waiting. Uncommitted
+    data can be lost on failure.
 11. **History export.** Export the selected loaded historical window separately from live CSV, with real UTC/local timestamps and metric coverage. Unknown values stay empty; names/paths remain formula-safe and filenames collision-free.
 
 ## Quality and security boundaries

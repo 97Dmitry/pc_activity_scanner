@@ -10,7 +10,7 @@ use egui::Color32;
 
 pub const ACCENT: Color32 = Color32::from_rgb(91, 227, 189);
 pub const MUTED: Color32 = Color32::from_rgb(154, 170, 188);
-pub const RAM: Color32 = Color32::from_rgb(244, 188, 115);
+pub const AMBER: Color32 = Color32::from_rgb(244, 188, 115);
 pub const TEXT: Color32 = Color32::from_rgb(241, 245, 251);
 pub const PANEL: Color32 = Color32::from_rgb(20, 26, 35);
 pub const LINE: Color32 = Color32::from_rgb(37, 46, 58);
@@ -18,7 +18,7 @@ pub const COLORS: [Color32; 4] = [
     ACCENT,
     Color32::from_rgb(121, 174, 255),
     Color32::from_rgb(182, 161, 255),
-    RAM,
+    AMBER,
 ];
 
 /// Fit numerical columns without wrapping; long names keep their full hover text.

@@ -1,4 +1,4 @@
-//! Read-only landing views. All rows and traces come from one accepted query.
+//! Landing views. All rows and traces come from one accepted query.
 use super::*;
 use egui::{Align2, Color32, FontId, Rect, Sense, pos2};
 
@@ -85,7 +85,12 @@ impl HistoryUi {
     ) {
         let height = ui.available_height();
         let compact = height < 610.;
-        let graph_height = (height * 0.49).clamp(193., 390.);
+        // Keep four rows (including partial coverage) visible at 960×600.
+        let graph_height = if comparing && compact {
+            (height * 0.43).clamp(172., 265.)
+        } else {
+            (height * 0.49).clamp(193., 390.)
+        };
         let custom = comparing && self.manual[1];
         let chosen: Vec<_> = if custom {
             self.compare
@@ -109,21 +114,44 @@ impl HistoryUi {
                 .inner_margin(if compact { 8 } else { 16 })
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        if custom {
+                            resource_menu(ui, &mut self.metric);
+                        }
+                        let title = if custom {
+                            format!("Свой список · {}", chosen.len())
+                        } else {
+                            let by = match self.auto_metric {
+                                Metric::Cpu => "времени CPU",
+                                Metric::Ram | Metric::RamPercent(_) => "байт-секундам памяти",
+                                Metric::Gpu => "средней загрузке GPU",
+                                Metric::Traffic => "суммарному трафику",
+                                Metric::Download => "объёму приёма",
+                                Metric::Upload => "объёму отдачи",
+                                Metric::Read => "объёму чтения",
+                                Metric::Write => "объёму записи",
+                            };
+                            format!("Лидеры по {by} · {}", chosen.len())
+                        };
+                        ui.label(
+                            RichText::new(title)
+                                .size(if compact { 16. } else { 19. })
+                                .strong(),
+                        );
+                    });
+                    let metric = if custom {
+                        self.metric
+                    } else {
+                        self.auto_metric
+                    };
                     if chosen.is_empty() {
-                        ui.heading("Нет измерений CPU за период");
-                        ui.weak("Выберите другой период или укажите приложения вручную.");
+                        ui.label(format!(
+                            "{}: по приложениям нет измерений за период.",
+                            metric.label()
+                        ));
+                        ui.weak("Выберите другой ресурс, период или укажите приложения вручную.");
                         return;
                     }
-                    let title = if custom {
-                        "Свой список".into()
-                    } else {
-                        format!("Лидеры по времени CPU: {}", chosen.len())
-                    };
-                    ui.label(
-                        RichText::new(format!("Загрузка CPU   ·   {title}"))
-                            .size(if compact { 16. } else { 19. })
-                            .strong(),
-                    );
                     let mut lines = Vec::new();
                     for (row, chunk) in chosen.chunks(4).enumerate() {
                         ui.horizontal(|ui| {
@@ -150,7 +178,7 @@ impl HistoryUi {
                                     data.series.iter().find(|s| s.application.id == a.id)
                                 {
                                     lines.push(ChartLine {
-                                        metric: Metric::Cpu,
+                                        metric,
                                         name: &a.name,
                                         points: &series.points,
                                         color,
@@ -163,8 +191,11 @@ impl HistoryUi {
                         - if compact { 106. } else { 133. }
                         - if chosen.len() > 4 { 25. } else { 0. })
                     .max(70.);
-                    if lines.is_empty() {
-                        ui.weak("Нет измерений выбранных приложений за период.");
+                    if !chosen.iter().any(|a| metric.measured(a) > 0.) {
+                        ui.weak(format!(
+                            "{}: нет измерений выбранных приложений за период.",
+                            metric.label()
+                        ));
                     } else {
                         plot(
                             ui,
@@ -173,7 +204,7 @@ impl HistoryUi {
                                 ..Default::default()
                             },
                             &lines,
-                            Metric::Cpu,
+                            metric,
                             &self.query,
                             &mut self.pending_zoom,
                             h,
@@ -192,7 +223,8 @@ impl HistoryUi {
                 "Приложения"
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.small("CPU, память и GPU — среднее   ·   Трафик и ввод-вывод — объём");
+                ui.small("Среднее или объём  ·  Под значением — покрытие периода")
+                    .on_hover_text("CPU, память и GPU — среднее за время измерений. Трафик и ввод-вывод — объём. Покрытие — доля выбранного периода с измерениями этого ресурса.");
             });
         });
         let n = if comparing {
@@ -207,7 +239,7 @@ impl HistoryUi {
                 &data.applications[i]
             }
         };
-        let mut maxima = [0_f64; 6];
+        let mut maxima = [0_f64; COLUMNS.len()];
         for a in &chosen {
             for (max, v) in maxima.iter_mut().zip(values(a)) {
                 *max = max.max(v.unwrap_or_default());
@@ -215,11 +247,26 @@ impl HistoryUi {
         }
         ui.spacing_mut().item_spacing.y = 0.;
         let header = if compact { 26. } else { 36. };
-        table_row(ui, header, None, None, &maxima);
-        let h = if comparing {
-            (ui.available_height() / 4.).clamp(38., 78.)
+        let span = self.query.to - self.query.from;
+        let default_metric = if !comparing {
+            Metric::Cpu
+        } else if custom {
+            self.metric
         } else {
-            header + 2.
+            self.auto_metric
+        };
+        let table = SummaryTable {
+            maxima,
+            span,
+            default_metric,
+        };
+        table.row(ui, header, None, None);
+        let h = if comparing {
+            (ui.available_height() / 4.).clamp(46., 78.)
+        } else if compact {
+            38.
+        } else {
+            46.
         };
         let mut open = None;
         ScrollArea::vertical()
@@ -228,18 +275,23 @@ impl HistoryUi {
             .show_rows(ui, h, n, |ui, range| {
                 for i in range {
                     let a = row(i);
-                    if table_row(ui, h, Some(a), comparing.then(|| APP_COLORS[i]), &maxima) {
-                        open = Some(a.id);
+                    if let Some(metric) =
+                        table.row(ui, h, Some(a), comparing.then(|| APP_COLORS[i]))
+                    {
+                        open = Some((a.id, metric));
                     }
                 }
             });
-        if let Some(id) = open {
+        if let Some((id, metric)) = open {
             self.selected = Some(id);
             self.manual[0] = true;
             self.show_chart[0] = true;
-            self.metric = Metric::Cpu;
+            self.metric = metric;
+            self.pickers[0] = Picker::new(metric);
+            self.application_requested = comparing;
             self.details = false;
             self.hidden.clear();
+            ui.ctx().request_repaint();
         }
     }
 
@@ -273,7 +325,10 @@ impl HistoryUi {
         let point = cursor.and_then(|t| hovered_point(&data.systems, t));
         let dy = area.height() / 5.;
         for (i, (lane, name)) in LANES.into_iter().enumerate() {
-            let color = APP_COLORS[i];
+            let color = match lane {
+                Resource(m) => m.color(),
+                Io => Metric::Read.color(),
+            };
             let top = area.top() + i as f32 * dy;
             let bottom = top + dy - 4.;
             let runs = measured_runs(&data.systems, |pt| lane.sample(pt));
@@ -353,116 +408,226 @@ impl HistoryUi {
     }
 }
 
-fn values(a: &ApplicationSummary) -> [Option<f64>; 6] {
-    let io = a
-        .metrics
-        .get(&MetricKind::IoRead)
-        .zip(a.metrics.get(&MetricKind::IoWrite))
-        .map(|(r, w)| r.integral + w.integral);
-    [
-        a.cpu_avg,
-        a.ram_avg,
-        a.gpu_avg,
-        a.downloaded_bytes,
-        a.uploaded_bytes,
-        io,
-    ]
+// The same boundaries drive hit testing, headers and values. I/O directions
+// have independent coverage and drill down to different charts.
+const COLUMNS: [(Metric, f32); 7] = [
+    (Metric::Cpu, 0.285),
+    (Metric::Ram, 0.415),
+    (Metric::Gpu, 0.495),
+    (Metric::Download, 0.615),
+    (Metric::Upload, 0.735),
+    (Metric::Read, 0.855),
+    (Metric::Write, 0.98),
+];
+
+fn values(a: &ApplicationSummary) -> [Option<f64>; COLUMNS.len()] {
+    COLUMNS.map(|(metric, _)| {
+        metric.score(
+            a,
+            match metric {
+                Metric::Cpu | Metric::Ram | Metric::Gpu => Ranking::Mean,
+                _ => Ranking::Volume,
+            },
+            0.,
+        )
+    })
 }
 
-fn table_row(
-    ui: &mut Ui,
-    h: f32,
-    app: Option<&ApplicationSummary>,
-    color: Option<Color32>,
-    maxima: &[f64; 6],
-) -> bool {
-    let clickable = app.is_some() && color.is_none();
-    let (r, response) = ui.allocate_exact_size(
-        vec2(ui.available_width(), h),
-        if clickable {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    let p = ui.painter();
-    p.rect_filled(
-        r,
-        0,
-        if app.is_none() || clickable && response.hovered() {
-            ui.visuals().extreme_bg_color
-        } else {
-            ui::PANEL
-        },
-    );
-    p.hline(r.x_range(), r.bottom(), (1., ui::LINE));
-    let size = if r.width() < 960. { 13. } else { 15. };
-    let mut left = r.left() + 14.;
-    if let Some(c) = color {
-        p.circle_filled(pos2(left + 4., r.center().y), 4., c);
-        left += 18.;
+fn partial_coverage(seconds: f64, span: i64) -> Option<String> {
+    if seconds <= 0. || seconds + 0.01 >= span as f64 {
+        return None;
     }
-    let x = |fraction: f32| r.left() + r.width() * fraction;
-    ui::cell(
-        ui,
-        Rect::from_min_max(pos2(left, r.top()), pos2(x(0.205), r.bottom())),
-        app.map_or("Приложение", |a| a.name.as_str()),
-        false,
-        size,
-        if app.is_some() { ui::TEXT } else { MUTED },
-    );
-    let vals = app.map(values).unwrap_or_default();
-    let mut start = x(0.21);
-    for (i, (title, end)) in [
-        ("CPU", 0.30),
-        ("Память", 0.44),
-        ("GPU", 0.55),
-        ("Приём", 0.69),
-        ("Отдача", 0.83),
-        ("Ввод-вывод", 0.98),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let end = x(end);
-        let val = vals[i];
-        let text = if app.is_none() {
-            title.to_string()
-        } else if i == 0 || i == 2 {
-            pct(val)
-        } else {
-            optional_bytes(val)
-        };
-        let rect = Rect::from_min_max(
-            pos2(start, r.top()),
-            pos2(end, r.bottom() - if color.is_some() { 9. } else { 0. }),
+    let percent = coverage(seconds, span);
+    Some(if percent < 1. {
+        "< 1%".into()
+    } else if percent > 99. {
+        "> 99%".into()
+    } else {
+        format!("{percent:.0}%")
+    })
+}
+
+struct SummaryTable {
+    maxima: [f64; COLUMNS.len()],
+    span: i64,
+    default_metric: Metric,
+}
+
+impl SummaryTable {
+    fn resource_at(&self, x: f32) -> Metric {
+        if x < 0.205 {
+            return self.default_metric;
+        }
+        COLUMNS
+            .iter()
+            .find(|(_, end)| x <= end + 0.004)
+            .map_or(Metric::Write, |(metric, _)| *metric)
+    }
+
+    fn row(
+        &self,
+        ui: &mut Ui,
+        h: f32,
+        app: Option<&ApplicationSummary>,
+        color: Option<Color32>,
+    ) -> Option<Metric> {
+        let clickable = app.is_some();
+        let (r, response) = ui.allocate_exact_size(
+            vec2(ui.available_width(), h),
+            if clickable {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
         );
+        let p = ui.painter();
+        p.rect_filled(
+            r,
+            0,
+            if app.is_none() || clickable && response.hovered() {
+                ui.visuals().extreme_bg_color
+            } else {
+                ui::PANEL
+            },
+        );
+        p.hline(r.x_range(), r.bottom(), (1., ui::LINE));
+        let size = if r.width() < 960. { 13. } else { 15. };
+        let focus = response
+            .interact_pointer_pos()
+            .or_else(|| response.hover_pos())
+            .map(|pos| self.resource_at((pos.x - r.left()) / r.width()))
+            .unwrap_or(self.default_metric);
+        let mut left = r.left() + 14.;
+        if let Some(c) = color {
+            p.circle_filled(pos2(left + 4., r.center().y), 4., c);
+            left += 18.;
+        }
+        let x = |fraction: f32| r.left() + r.width() * fraction;
         ui::cell(
             ui,
-            rect,
-            &text,
-            true,
+            Rect::from_min_max(pos2(left, r.top()), pos2(x(0.205), r.bottom())),
+            app.map_or("Приложение", |a| a.name.as_str()),
+            false,
             size,
-            if val.is_some() { ui::TEXT } else { MUTED },
+            if app.is_some() { ui::TEXT } else { MUTED },
         );
-        if let (Some(c), Some(v)) = (color, val) {
-            let w = rect.width().min(97.);
-            let y = r.bottom() - h * 0.22;
-            p.hline(end - w..=end, y, (3., ui::LINE));
-            if maxima[i] > 0. && v > 0. {
-                p.hline(end - w..=end - w + w * (v / maxima[i]) as f32, y, (3., c));
+        let vals = app.map(values).unwrap_or_default();
+        let mut start = x(0.21);
+        for (i, (metric, end)) in COLUMNS.into_iter().enumerate() {
+            let end = x(end);
+            let val = vals[i];
+            let text = if app.is_none() {
+                metric.label().to_string()
+            } else if i == 0 || i == 2 {
+                pct(val)
+            } else {
+                optional_bytes(val)
+            };
+            let fraction = app.and_then(|a| partial_coverage(metric.measured(a), self.span));
+            let line_height = if fraction.is_some() { 14. } else { 0. };
+            let rect = Rect::from_min_max(
+                pos2(start, r.top()),
+                pos2(
+                    end,
+                    r.bottom() - line_height - if color.is_some() { 8. } else { 0. },
+                ),
+            );
+            ui::cell(
+                ui,
+                rect,
+                &text,
+                true,
+                size,
+                if clickable && response.hovered() && focus == metric {
+                    metric.color()
+                } else if val.is_some() {
+                    ui::TEXT
+                } else {
+                    MUTED
+                },
+            );
+            if let Some(percent) = fraction {
+                p.text(
+                    pos2(end, rect.center().y + 15.),
+                    Align2::RIGHT_CENTER,
+                    percent,
+                    FontId::proportional(11.),
+                    MUTED,
+                );
             }
+            if let (Some(c), Some(v)) = (color, val) {
+                let w = rect.width().min(97.);
+                let y = r.bottom() - (h * 0.11).clamp(5., 10.);
+                p.hline(end - w..=end, y, (3., ui::LINE));
+                if self.maxima[i] > 0. && v > 0. {
+                    p.hline(
+                        end - w..=end - w + w * (v / self.maxima[i]) as f32,
+                        y,
+                        (3., c),
+                    );
+                }
+            }
+            start = end + 8.;
         }
-        start = end + 8.;
+        let clicked = clickable && response.clicked();
+        if let Some(a) = app {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &a.name));
+            response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_ui(|ui| {
+                    ui.strong(&a.name);
+                    if !a.executable.is_empty() {
+                        ui.label(&a.executable);
+                    }
+                    ui.label(format!(
+                        "{}: измерено {} из {}",
+                        focus.label(),
+                        duration(focus.measured(a)),
+                        duration(self.span as f64)
+                    ));
+                    ui.weak("Нажмите, чтобы открыть график приложения.");
+                });
+        }
+        clicked.then_some(focus)
     }
-    let clicked = clickable && response.clicked();
-    if let Some(a) = app {
-        response.on_hover_text(format!(
-            "{}\n{}\nВремя наблюдения: {}",
-            a.name,
-            a.executable,
-            duration(a.observed_secs)
-        ));
+}
+
+#[test]
+fn history_cells_open_their_own_resources_and_keep_independent_coverage() {
+    let table = SummaryTable {
+        maxima: Default::default(),
+        span: 300,
+        default_metric: Metric::Traffic,
+    };
+    assert_eq!(table.resource_at(0.13), Metric::Traffic);
+    for (x, expected) in [
+        (0.23, Metric::Cpu),
+        (0.32, Metric::Ram),
+        (0.46, Metric::Gpu),
+        (0.51, Metric::Download),
+        (0.70, Metric::Upload),
+        (0.81, Metric::Read),
+        (0.94, Metric::Write),
+    ] {
+        assert_eq!(table.resource_at(x), expected);
     }
-    clicked
+    let app = ApplicationSummary {
+        cpu_avg: Some(0.),
+        cpu_observed_secs: 300.,
+        ram_avg: Some(1024.),
+        ram_observed_secs: 30.,
+        ..Default::default()
+    };
+    assert_eq!(values(&app)[0], Some(0.));
+    assert_eq!(values(&app)[2], None);
+    assert_eq!(
+        partial_coverage(Metric::Cpu.measured(&app), table.span),
+        None
+    );
+    assert_eq!(
+        partial_coverage(Metric::Ram.measured(&app), table.span).as_deref(),
+        Some("10%")
+    );
+    assert_eq!(partial_coverage(0.5, 300).as_deref(), Some("< 1%"));
+    assert_eq!(partial_coverage(299.8, 300).as_deref(), Some("> 99%"));
 }

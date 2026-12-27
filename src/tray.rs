@@ -1,19 +1,40 @@
 //! Cross-platform system tray with dedicated small-size artwork.
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU8, Ordering},
 };
 #[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 use tray_icon::{
     Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuId, MenuItem},
+    menu::{Menu, MenuEvent, MenuItem},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrayAction {
-    Show,
-    Toggle,
-    Quit,
+    Show = 1,
+    Toggle = 2,
+    Quit = 4,
+}
+
+#[derive(Default)]
+struct Pending(AtomicU8);
+
+impl Pending {
+    fn push(&self, action: TrayAction) {
+        if action == TrayAction::Toggle {
+            self.0.fetch_xor(action as u8, Ordering::Relaxed);
+        } else {
+            self.0.fetch_or(action as u8, Ordering::Relaxed);
+        }
+    }
+
+    fn take(&self) -> Option<TrayAction> {
+        let bits = self.0.swap(0, Ordering::Relaxed);
+        [TrayAction::Quit, TrayAction::Show, TrayAction::Toggle]
+            .into_iter()
+            .find(|action| bits & *action as u8 != 0)
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -31,13 +52,11 @@ fn activation_pair(previous: &mut Option<Instant>, now: Instant) -> bool {
 
 pub struct Tray {
     _icon: TrayIcon,
-    toggle: Arc<AtomicBool>,
-    show_id: MenuId,
-    quit_id: MenuId,
+    pending: Arc<Pending>,
 }
 
 impl Tray {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(ctx: &eframe::egui::Context) -> Result<Self, String> {
         let menu = Menu::new();
         let show = MenuItem::new("Открыть монитор", true, None);
         let quit = MenuItem::new("Завершить программу", true, None);
@@ -49,8 +68,25 @@ impl Tray {
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false);
         let id = builder.id().clone();
-        let toggle = Arc::new(AtomicBool::new(false));
-        let pending = toggle.clone();
+        let pending = Arc::new(Pending::default());
+        let menu_actions = Arc::clone(&pending);
+        let show_id = show.id().clone();
+        let quit_id = quit.id().clone();
+        let menu_ctx = ctx.clone();
+        // eframe runs logic-only passes on repaint requests while hidden.
+        // Never mutate viewport state from a native menu callback.
+        MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+            if event.id == show_id {
+                menu_actions.push(TrayAction::Show);
+            } else if event.id == quit_id {
+                menu_actions.push(TrayAction::Quit);
+            } else {
+                return;
+            }
+            menu_ctx.request_repaint();
+        })));
+        let clicks = Arc::clone(&pending);
+        let click_ctx = ctx.clone();
         #[cfg(target_os = "linux")]
         let previous = std::sync::Mutex::new(None);
         // Timestamp at delivery: hidden windows poll too slowly to time clicks.
@@ -76,32 +112,39 @@ impl Tray {
                 _ => false,
             };
             if double_click {
-                pending.fetch_xor(true, Ordering::Relaxed);
+                clicks.push(TrayAction::Toggle);
+                click_ctx.request_repaint();
             }
         }));
         let icon = builder.build().map_err(|e| e.to_string())?;
         Ok(Self {
             _icon: icon,
-            toggle,
-            show_id: show.id().clone(),
-            quit_id: quit.id().clone(),
+            pending,
         })
     }
 
     pub fn poll(&self) -> Option<TrayAction> {
-        let mut action = self
-            .toggle
-            .swap(false, Ordering::Relaxed)
-            .then_some(TrayAction::Toggle);
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
-            if event.id == self.show_id {
-                action = Some(TrayAction::Show);
-            } else if event.id == self.quit_id {
-                return Some(TrayAction::Quit);
-            }
-        }
-        action
+        self.pending.take()
     }
+}
+
+#[test]
+fn menu_commands_take_priority_and_toggle_pairs_cancel() {
+    use TrayAction::*;
+    let pending = Pending::default();
+    pending.push(Toggle);
+    pending.push(Toggle);
+    assert_eq!(pending.take(), None);
+    pending.push(Toggle);
+    assert_eq!(pending.take(), Some(Toggle));
+    pending.push(Toggle);
+    pending.push(Show);
+    assert_eq!(pending.take(), Some(Show));
+    pending.push(Quit);
+    pending.push(Toggle);
+    pending.push(Show);
+    assert_eq!(pending.take(), Some(Quit));
+    assert_eq!(pending.take(), None);
 }
 
 #[test]
