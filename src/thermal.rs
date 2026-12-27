@@ -4,6 +4,8 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const MAX_READINGS: usize = 256;
+pub const TREND_LIMIT: usize = 60;
+pub const FRESH_FOR: Duration = Duration::from_secs(12);
 #[cfg(target_os = "windows")]
 mod adl;
 mod nvml;
@@ -116,12 +118,16 @@ impl ThermalSnapshot {
                 "Среднее по доступным логическим CPU",
             );
         }
-        next.extend_trends(self);
+        // The collector can miss a hardware poll even within FRESH_FOR. Every
+        // trend ends at the same poll, so a gap must start a new host series.
+        if self.updated_at == sensors.previous_poll {
+            next.extend_trends(self);
+        }
         *self = next;
     }
     pub fn fresh(&self, now: Instant) -> bool {
         self.updated_at
-            .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(12))
+            .is_some_and(|at| now.saturating_duration_since(at) <= FRESH_FOR)
     }
     pub fn gpu_load(&self, now: Instant) -> Option<f64> {
         if !self.fresh(now) {
@@ -135,16 +141,24 @@ impl ThermalSnapshot {
             .reduce(f64::max)
     }
     pub fn hottest(&self, group: ThermalGroup, now: Instant) -> Option<f64> {
+        self.hottest_reading(group, now).map(|(_, value)| value)
+    }
+    pub fn hottest_reading(
+        &self,
+        group: ThermalGroup,
+        now: Instant,
+    ) -> Option<(&ThermalReading, f64)> {
         if !self.fresh(now) {
             return None;
         }
         self.readings
             .iter()
             .filter(|r| r.group == group)
-            .filter_map(|r| r.celsius)
-            .reduce(f64::max)
+            .filter_map(|r| r.celsius.and_then(celsius).map(|value| (r, value)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
     }
     fn extend_trends(&mut self, previous: &Self) {
+        self.previous_poll = previous.updated_at;
         if !previous.fresh(self.updated_at.unwrap_or_else(Instant::now)) {
             return;
         }
@@ -158,13 +172,15 @@ impl ThermalSnapshot {
                 continue;
             };
             if row.label != last.label
+                || row.source != last.source
                 || row.group != last.group
                 || row.measurement().1 != last.measurement().1
                 || row.trend.is_empty()
             {
                 continue;
             }
-            let mut values = last.trend[last.trend.len().saturating_sub(59)..].to_vec();
+            let mut values =
+                last.trend[last.trend.len().saturating_sub(TREND_LIMIT - 1)..].to_vec();
             values.push(row.trend[0]);
             row.trend = values.into();
         }
@@ -175,6 +191,7 @@ pub struct ThermalSnapshot {
     pub readings: Vec<ThermalReading>,
     pub status: String,
     pub updated_at: Option<Instant>,
+    pub(crate) previous_poll: Option<Instant>,
 }
 pub struct ThermalSampler {
     state: Arc<RwLock<ThermalSnapshot>>,
@@ -302,6 +319,7 @@ impl Source {
             readings: result.readings,
             status,
             updated_at: Some(started),
+            previous_poll: None,
         }
     }
 }
@@ -877,24 +895,104 @@ mod tests {
     }
 
     #[test]
-    fn host_trends_advance_once_per_sensor_sample_and_reset_on_missing_cpu() {
+    fn group_maximum_identifies_the_fresh_temperature_that_drives_alerts() {
         let at = Instant::now();
-        let mut cache = ThermalSnapshot::default();
-        let mut sensors = ThermalSnapshot {
+        let mut sample = ThermalSnapshot {
             updated_at: Some(at),
             ..Default::default()
         };
-        for (offset, cpu) in [(0, Some(30.)), (0, Some(80.)), (5, Some(40.))] {
-            sensors.updated_at = Some(at + Duration::from_secs(offset));
-            cache.update_host(&sensors, sensors.updated_at.unwrap(), cpu, 1, 2);
+        for (group, id, value) in [
+            (ThermalGroup::Cpu, "package", Some(61.5)),
+            (ThermalGroup::Cpu, "core", Some(52.)),
+            (ThermalGroup::Cpu, "missing", None),
+            (ThermalGroup::Cpu, "invalid", Some(f64::NAN)),
+            (ThermalGroup::Zones, "acpi", Some(85.)),
+        ] {
+            sample.readings.push(ThermalReading {
+                group,
+                id: id.into(),
+                celsius: value,
+                ..Default::default()
+            });
         }
-        assert_eq!(&*cache.readings[0].trend, &[30., 40.]);
-        for (offset, cpu) in [(10, None), (15, Some(50.))] {
-            sensors.updated_at = Some(at + Duration::from_secs(offset));
-            cache.update_host(&sensors, sensors.updated_at.unwrap(), cpu, 1, 2);
+        let until = at + FRESH_FOR;
+        let (r, value) = sample.hottest_reading(ThermalGroup::Cpu, until).unwrap();
+        assert_eq!(r.id, "package");
+        assert_eq!(value, 61.5);
+        assert_eq!(sample.hottest(ThermalGroup::Cpu, until), Some(value));
+        assert_eq!(sample.hottest(ThermalGroup::Memory, until), None);
+        assert!(
+            sample
+                .hottest_reading(ThermalGroup::Cpu, until + Duration::from_nanos(1))
+                .is_none()
+        );
+    }
+    #[test]
+    fn host_trends_advance_once_per_sensor_sample_and_reset_on_missing_cpu() {
+        let at = Instant::now();
+        let mut cache = ThermalSnapshot::default();
+        let mut sensors = ThermalSnapshot::default();
+        for (offset, cpu) in [(0, Some(30.)), (5, Some(40.)), (10, None), (15, Some(50.))] {
+            let now = at + Duration::from_secs(offset);
+            let mut next = ThermalSnapshot {
+                updated_at: Some(now),
+                ..Default::default()
+            };
+            next.extend_trends(&sensors);
+            sensors = next;
+            cache.update_host(&sensors, now, cpu, 1, 2);
+            cache.update_host(&sensors, now, Some(80.), 1, 2);
+            if offset == 5 {
+                assert_eq!(&*cache.readings[0].trend, &[30., 40.]);
+            }
         }
         assert_eq!(&*cache.readings[0].trend, &[50.]);
         assert_eq!(cache.readings[1].trend.len(), 4);
+    }
+    #[test]
+    fn a_skipped_hardware_poll_cannot_shift_host_values_onto_another_sample() {
+        let at = Instant::now();
+        let mut host = ThermalSnapshot::default();
+        let mut sensors = ThermalSnapshot::default();
+        for i in 0..4 {
+            let now = at + Duration::from_secs(5 * i);
+            let mut next = ThermalSnapshot {
+                updated_at: Some(now),
+                readings: vec![ThermalReading {
+                    id: "gpu".into(),
+                    extra: Some((i as f64, "%")),
+                    trend: Arc::from([i as f64]),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            next.extend_trends(&sensors);
+            sensors = next;
+            if i != 1 {
+                host.update_host(&sensors, now, Some(10. + i as f64), 1, 2);
+            }
+        }
+        assert_eq!(&*sensors.readings[0].trend, &[0., 1., 2., 3.]);
+        assert_eq!(&*host.readings[0].trend, &[12., 13.]);
+        assert_eq!(host.readings[1].trend.len(), 2);
+    }
+    #[test]
+    fn a_changed_source_with_the_same_id_and_label_starts_a_new_trend() {
+        let at = Instant::now();
+        let sample = |at, source: &str, v| ThermalSnapshot {
+            updated_at: Some(at),
+            readings: vec![ThermalReading {
+                id: "cpu0".into(),
+                label: "CPU 0".into(),
+                source: source.into(),
+                trend: Arc::from([v]),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut current = sample(at + Duration::from_secs(5), "new", 42.);
+        current.extend_trends(&sample(at, "old", 55.));
+        assert_eq!(&*current.readings[0].trend, &[42.]);
     }
     #[test]
     fn trends_expire_and_keep_only_last_sixty() {
