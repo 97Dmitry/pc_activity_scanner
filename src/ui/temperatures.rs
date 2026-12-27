@@ -9,12 +9,15 @@ use eframe::egui::{self, Color32, Rect, RichText, ScrollArea, Sense, Ui, pos2, v
 use std::time::{Duration, Instant};
 
 mod comparison;
+mod processor;
 #[cfg(test)]
 mod tests;
 use comparison::Comparison;
 
 const CPU_TITLE: &str = "Процессор";
+const CPU_DETAILS: &str = "Ядра и датчики";
 const FREQUENCY_TITLE: &str = "Частоты логических CPU";
+const GPU_DETAILS: &str = "Другие датчики GPU";
 const STORAGE_TITLE: &str = "Накопители";
 const ACTIVITY_TITLE: &str = "Активность накопителей";
 const GROUPS: [(Group, &str); 8] = [
@@ -32,6 +35,8 @@ const GROUPS: [(Group, &str); 8] = [
 struct Sensors {
     search: String,
     comparison: Comparison,
+    cpu: processor::State,
+    gpu_details: bool,
 }
 
 struct Readings<'a> {
@@ -40,6 +45,20 @@ struct Readings<'a> {
     now: Instant,
     live: bool,
     compact: bool,
+    row_height: f32,
+}
+
+impl Readings<'_> {
+    fn valid_cpu_interval(&self) -> bool {
+        self.live && self.snapshot.sample_seconds > 0. && self.snapshot.sample_seconds <= 15.
+    }
+
+    fn thread_load(&self, index: usize) -> Option<f32> {
+        self.snapshot
+            .logical_cpus
+            .get(index)?
+            .filter(|v| self.valid_cpu_interval() && (0.0..=100.).contains(v))
+    }
 }
 
 pub fn landing(ctx: &egui::Context) {
@@ -94,7 +113,7 @@ fn matches(query: &str, fields: &[&str]) -> bool {
             .any(|text| text.to_lowercase().contains(query))
 }
 
-fn matches_reading(query: &str, r: &Reading) -> bool {
+fn matches_reading(query: &str, r: &Reading, brand: &str) -> bool {
     let alias = match r.group {
         Group::Cpu => "CPU",
         Group::Gpu => "GPU",
@@ -105,6 +124,8 @@ fn matches_reading(query: &str, r: &Reading) -> bool {
         query,
         &[&r.label, &r.id, &r.source, r.measurement().1, alias],
     ) || (r.per_cpu_frequency() && matches(query, &[FREQUENCY_TITLE]))
+        || (r.group == Group::Cpu && matches(query, &[brand, CPU_DETAILS]))
+        || (r.group == Group::Gpu && matches(query, &[GPU_DETAILS]))
         || GROUPS
             .iter()
             .any(|(group, title)| r.group == *group && matches(query, &[title]))
@@ -130,6 +151,8 @@ fn show_at(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig, now: Instant) {
         if !live {
             rows.truncate(t.readings.len());
         }
+        // PDH and sysfs both return logical CPUs in arbitrary order.
+        rows.sort_by_key(|r| (r.per_cpu_frequency(), r.frequency_cpu().unwrap_or(u32::MAX)));
     }
     let mut units = Vec::new();
     for r in &rows {
@@ -196,16 +219,22 @@ fn show_at(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig, now: Instant) {
     });
     ui.add_space(if compact { 4. } else { 14. });
     if compare.open {
-        compare.show(ui, &rows, &units);
+        compare.show(ui, &rows, &units, &s.cpu.brand);
     } else {
+        let height = ui.available_height();
+        // Budget for four group headings, twelve overview rows (including
+        // both expanders), the column header and a thermal status line.
+        let row_height = (height / 18.)
+            .floor()
+            .clamp(28., if compact { 38. } else { 42. });
         let data = Readings {
             snapshot: s,
             rows,
             now,
             live,
-            compact,
+            compact: row_height < 40.,
+            row_height,
         };
-        let height = ui.available_height();
         let width = ui.available_width();
         let show_cores = !collapsed(ui, CPU_TITLE);
         let gap = if compact { 12. } else { 20. };
@@ -218,12 +247,14 @@ fn show_at(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig, now: Instant) {
         ui.spacing_mut().item_spacing.x = gap;
         ui.horizontal_top(|ui| {
             let vertical = egui::Layout::top_down(egui::Align::Min);
-            ui.allocate_ui_with_layout(vec2(main_width, height), vertical, |ui| {
-                table(ui, &data, alerts, &mut state, reset_scroll);
-            });
+            let hovered = ui
+                .allocate_ui_with_layout(vec2(main_width, height), vertical, |ui| {
+                    table(ui, &data, alerts, &mut state, reset_scroll)
+                })
+                .inner;
             if show_cores {
                 ui.allocate_ui_with_layout(vec2(side, height), vertical, |ui| {
-                    cores(ui, s, live, compact)
+                    threads(ui, &data, hovered)
                 });
             }
         });
@@ -237,17 +268,20 @@ fn band(ui: &mut Ui, h: f32, color: Color32) -> Rect {
     r.shrink2(vec2(12., 0.))
 }
 
-fn cores(ui: &mut Ui, s: &Snapshot, live: bool, compact: bool) {
+fn threads(ui: &mut Ui, data: &Readings<'_>, hovered: Option<usize>) {
+    let s = data.snapshot;
+    let compact = data.compact;
+    let highlighted = hovered.and_then(|i| s.cpu.cores.get(i));
     ui.spacing_mut().item_spacing.y = 0.;
     let r = band(ui, if compact { 30. } else { 40. }, LINE);
     let size = if compact { 13. } else { 15. };
-    let valid = live && s.sample_seconds > 0. && s.sample_seconds <= 15.;
+    let valid = data.valid_cpu_interval();
     let n = s.logical_cpus.len();
     let count = s.logical_cpu_count;
     let title = if n < count {
         format!("CPU · {n} из {count}")
     } else {
-        format!("Загрузка CPU · {count}")
+        format!("Потоки CPU · {count}")
     };
     let mean = if valid && n == count {
         logical_cpu_average(&s.logical_cpus)
@@ -270,10 +304,11 @@ fn cores(ui: &mut Ui, s: &Snapshot, live: bool, compact: bool) {
             ui.label(format!("Среднее по логическим CPU: {}", format_pct(mean)));
             let total = (valid && s.cpu_pct.is_finite()).then_some(s.cpu_pct);
             ui.label(format!("Общая загрузка CPU: {}", format_pct(total)));
+            ui.weak("Потоки обновляются с каждым замером системы.");
         });
     let h = ((ui.available_height() - 2.) / 16.).clamp(23., 48.);
     if n == 0 {
-        ui.weak("Нет данных по ядрам");
+        ui.weak("Нет данных по потокам");
         return;
     }
     ScrollArea::vertical()
@@ -281,29 +316,20 @@ fn cores(ui: &mut Ui, s: &Snapshot, live: bool, compact: bool) {
         .auto_shrink([false, false])
         .show_rows(ui, h, n, |ui, range| {
             for i in range {
-                let r = band(ui, h, PANEL);
-                cell(ui, r, &format!("CPU {i}"), false, size, TEXT);
-                let v = s.logical_cpus[i].filter(|_| valid);
-                let color = if v.is_some_and(|x| x >= 80.) {
-                    AMBER
+                let background = if highlighted.is_some_and(|c| c.threads.contains(&i)) {
+                    ui.visuals().selection.bg_fill
                 } else {
-                    ACCENT
+                    PANEL
                 };
+                let r = band(ui, h, background);
+                let id = s.cpu.logical_ids.get(i).copied().unwrap_or(i as u32);
+                cell(ui, r, &format!("CPU {id}"), false, size, TEXT);
+                let v = data.thread_load(i);
                 let bar = Rect::from_center_size(
                     r.center() + vec2(7., 0.),
                     vec2((r.width() - if n > 999 { 124. } else { 108. }).max(20.), 7.),
                 );
-                ui.painter().rect_filled(bar, 4, LINE);
-                if let Some(value) = v.filter(|v| *v > 0.) {
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(
-                            bar.min,
-                            vec2(bar.width() * value / 100., bar.height()),
-                        ),
-                        4,
-                        color,
-                    );
-                }
+                let color = usage_bar(ui, bar, v);
                 cell(
                     ui,
                     r,
@@ -314,6 +340,23 @@ fn cores(ui: &mut Ui, s: &Snapshot, live: bool, compact: bool) {
                 );
             }
         });
+}
+
+fn usage_bar(ui: &Ui, bar: Rect, usage: Option<f32>) -> Color32 {
+    let color = match usage {
+        None => MUTED,
+        Some(v) if v >= 80. => AMBER,
+        Some(_) => ACCENT,
+    };
+    ui.painter().rect_filled(bar, 4, LINE);
+    if let Some(value) = usage.filter(|v| *v > 0.) {
+        ui.painter().rect_filled(
+            Rect::from_min_size(bar.min, vec2(bar.width() * value / 100., bar.height())),
+            4,
+            color,
+        );
+    }
+    color
 }
 
 fn threshold(alerts: &AlertConfig, group: Group) -> Option<f64> {
@@ -338,7 +381,13 @@ fn empty_message(data: &Readings<'_>, searching: bool) -> &'static str {
     }
 }
 
-fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sensors, reset: bool) {
+fn table(
+    ui: &mut Ui,
+    data: &Readings<'_>,
+    alerts: &AlertConfig,
+    state: &mut Sensors,
+    reset: bool,
+) -> Option<usize> {
     let s = data.snapshot;
     let compact = data.compact;
     let query = state.search.trim().to_lowercase();
@@ -349,7 +398,7 @@ fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sen
         .rows
         .iter()
         .copied()
-        .filter(|r| matches_reading(&query, r))
+        .filter(|r| matches_reading(&query, r, &s.cpu.brand))
         .collect();
     let devices: Vec<_> = s
         .devices
@@ -357,13 +406,13 @@ fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sen
         .filter(|d| data.live && matches(&query, &[&d.name, &d.id, STORAGE_TITLE, ACTIVITY_TITLE]))
         .collect();
     ui.spacing_mut().item_spacing.y = 0.;
-    let h = if compact { 33. } else { 45. };
+    let h = data.row_height;
     let header = band(ui, if compact { 30. } else { 40. }, LINE);
     columns(ui, header, None, MUTED, false, compact);
     if searching && rows.is_empty() && devices.is_empty() {
         let r = band(ui, h, PANEL);
         cell(ui, r, empty_message(data, true), false, 14., MUTED);
-        return;
+        return None;
     }
     let mut scroll = ScrollArea::vertical()
         .id_salt("sensor-rows")
@@ -371,6 +420,7 @@ fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sen
     if reset {
         scroll = scroll.vertical_scroll_offset(0.);
     }
+    let mut hovered = None;
     scroll.show(ui, |ui| {
         let mut cpu_open = true;
         let mut storage_open = true;
@@ -378,12 +428,9 @@ fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sen
             if group == Group::Events && !cpu_open {
                 continue;
             }
-            let readings = rows
-                .iter()
-                .copied()
-                .filter(|r| r.group == group && !r.per_cpu_frequency());
+            let readings: Vec<_> = rows.iter().copied().filter(|r| r.group == group).collect();
             if (i >= 4 || searching)
-                && readings.clone().next().is_none()
+                && readings.is_empty()
                 && (group != Group::Storage || devices.is_empty())
             {
                 continue;
@@ -398,7 +445,12 @@ fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sen
                     value,
                     limit,
                 });
-            if !heading(ui, name, color, h, searching, peak) {
+            let brand = if group == Group::Cpu {
+                s.cpu.brand.as_str()
+            } else {
+                ""
+            };
+            if !heading(ui, name, color, h, searching, peak, brand) {
                 match group {
                     Group::Cpu => cpu_open = false,
                     Group::Storage => storage_open = false,
@@ -412,9 +464,15 @@ fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sen
             if group == Group::Events {
                 ui.weak("За интервал. Не показывает, активен ли троттлинг сейчас.");
             }
-            let mut empty = true;
-            for reading in readings {
-                empty = false;
+            if readings.is_empty() && group == Group::Storage && !devices.is_empty() {
+                disk_table(ui, &devices, h);
+                continue;
+            }
+            if readings.is_empty() && !(group == Group::Cpu && processor::waiting_for_load(data)) {
+                let r = band(ui, h, PANEL);
+                cell(ui, r, empty_message(data, false), false, 14., MUTED);
+            }
+            let mut row = |ui: &mut Ui, reading: &Reading| {
                 let warning = reading
                     .celsius
                     .zip(limit)
@@ -428,31 +486,79 @@ fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sen
                     samples,
                     &mut state.comparison,
                 );
-            }
-            if empty && group == Group::Storage && !devices.is_empty() {
-                disk_table(ui, &devices, h);
-            } else if empty {
-                let r = band(ui, h, PANEL);
-                cell(ui, r, empty_message(data, false), false, 14., MUTED);
+            };
+            match group {
+                Group::Cpu if !searching => {
+                    hovered = processor::show(ui, data, &readings, limit, &mut state.cpu, row);
+                }
+                Group::Gpu if !searching && readings.len() > 4 => {
+                    gpu_section(ui, readings, h, &mut state.gpu_details, row);
+                }
+                _ => {
+                    for reading in readings {
+                        row(ui, reading);
+                    }
+                }
             }
         }
         if storage_open
             && !devices.is_empty()
             && rows.iter().any(|r| r.group == Group::Storage)
-            && heading(ui, ACTIVITY_TITLE, AMBER, h, searching, None)
+            && heading(ui, ACTIVITY_TITLE, AMBER, h, searching, None, "")
         {
             disk_table(ui, &devices, h);
         }
-        let freq = rows.iter().copied().filter(|r| r.per_cpu_frequency());
-        if cpu_open
-            && freq.clone().next().is_some()
-            && heading(ui, FREQUENCY_TITLE, ACCENT, h, searching, None)
-        {
-            for r in freq {
-                reading_row(ui, r, ACCENT, false, h, samples, &mut state.comparison);
-            }
+    });
+    hovered
+}
+
+fn gpu_section(
+    ui: &mut Ui,
+    mut readings: Vec<&Reading>,
+    h: f32,
+    open: &mut bool,
+    mut row: impl FnMut(&mut Ui, &Reading),
+) {
+    // Keep all thermal flags visible. Prefer vendor temperatures and loads
+    // over WDDM on hybrid laptops, without guessing which adapters correspond.
+    readings.sort_by_key(|r| {
+        if r.throttled.is_some() {
+            0
+        } else if r.gpu_load {
+            1
+        } else if r.celsius.is_some() {
+            2 + u8::from(r.id.starts_with("wddm:"))
+        } else {
+            4
         }
     });
+    let primary = readings
+        .iter()
+        .enumerate()
+        .take_while(|(i, r)| {
+            r.throttled.is_some() || (*i < 4 && (r.gpu_load || r.celsius.is_some()))
+        })
+        .count()
+        .max(1);
+    let (summary, extra) = readings.split_at_mut(primary);
+    summary.sort_by_key(|r| r.gpu_load);
+    for r in summary {
+        row(ui, r);
+    }
+    if !extra.is_empty()
+        && details(
+            ui,
+            GPU_DETAILS,
+            &extra.len().to_string(),
+            COLORS[1],
+            h,
+            open,
+        )
+    {
+        for r in extra {
+            row(ui, r);
+        }
+    }
 }
 
 fn disk_table(ui: &mut Ui, devices: &[&DeviceRow], h: f32) {
@@ -511,6 +617,41 @@ struct Peak<'a> {
     limit: Option<f64>,
 }
 
+fn triangle(ui: &Ui, r: Rect, open: bool, color: Color32) {
+    let c = r.left_center() + vec2(5., 0.);
+    let points = if open {
+        vec![c + vec2(-5., -3.), c + vec2(5., -3.), c + vec2(0., 4.)]
+    } else {
+        vec![c + vec2(-3., -5.), c + vec2(-3., 5.), c + vec2(4., 0.)]
+    };
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+fn details(ui: &mut Ui, title: &str, hint: &str, color: Color32, h: f32, open: &mut bool) -> bool {
+    let r = band(ui, h, ui.visuals().extreme_bg_color);
+    let full = r.expand2(vec2(12., 0.));
+    let response = ui
+        .interact(full, ui.scope_id().with(title), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
+    if response.clicked() {
+        *open = !*open;
+    }
+    if response.hovered() || response.has_focus() {
+        ui.painter()
+            .rect_filled(full, 0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    triangle(ui, r, *open, color);
+    let size = if h < 40. { 13. } else { 15. };
+    cell(ui, r.with_min_x(r.left() + 18.), title, false, size, color);
+    cell(ui, r.with_min_x(r.center().x), hint, true, size, TEXT);
+    *open
+}
+
 fn heading(
     ui: &mut Ui,
     title: &str,
@@ -518,6 +659,7 @@ fn heading(
     h: f32,
     searching: bool,
     peak: Option<Peak<'_>>,
+    brand: &str,
 ) -> bool {
     let r = band(ui, h * 0.86, ui.visuals().panel_fill);
     let full = r.expand2(vec2(12., 0.));
@@ -527,6 +669,16 @@ fn heading(
     if searching {
         // Reveal matches in collapsed groups without overwriting the user's choices.
         cell(ui, r, title, false, size, color);
+        if !brand.is_empty() {
+            cell(
+                ui,
+                r.with_min_x(r.left() + 110.),
+                processor::short_brand(brand),
+                false,
+                size,
+                TEXT,
+            );
+        }
         return true;
     }
     let id = egui::Id::unique(("sensor-group", title));
@@ -543,22 +695,12 @@ fn heading(
     if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(full, 0, LINE);
     }
-    let c = r.left_center() + vec2(5., 0.);
-    let points = if open {
-        vec![c + vec2(-5., -3.), c + vec2(5., -3.), c + vec2(0., 4.)]
-    } else {
-        vec![c + vec2(-3., -5.), c + vec2(-3., 5.), c + vec2(4., 0.)]
-    };
-    ui.painter().add(egui::Shape::convex_polygon(
-        points,
-        color,
-        egui::Stroke::NONE,
-    ));
+    triangle(ui, r, open, color);
     let mut name = r.with_min_x(r.left() + 18.);
-    if let Some(peak) = peak {
-        name.max.x = r.left() + r.width() * 0.36;
+    if let Some(peak) = &peak {
+        name.max.x = r.left() + r.width() * if brand.is_empty() { 0.36 } else { 0.46 };
         let mut sensor = r.with_min_x(name.right() + 10.);
-        sensor.max.x -= 164.;
+        sensor.max.x -= if h < 40. { 150. } else { 172. };
         let warning = peak.limit.is_some_and(|limit| peak.value >= limit);
         cell(ui, sensor, &peak.reading.label, true, size - 1., MUTED);
         cell(
@@ -569,7 +711,18 @@ fn heading(
             size,
             if warning { Color32::LIGHT_RED } else { color },
         );
+    }
+    if !brand.is_empty() {
+        let model = name.with_min_x(name.left() + if h < 40. { 94. } else { 110. });
+        name.max.x = model.left() - 6.;
+        cell(ui, model, processor::short_brand(brand), false, size, TEXT);
+    }
+    if !brand.is_empty() || peak.is_some() {
         response.on_hover_ui(|ui| {
+            if !brand.is_empty() {
+                ui.strong(brand);
+            }
+            let Some(peak) = peak else { return };
             ui.strong(format!("Максимум сейчас: {:.1} °C", peak.value));
             describe(ui, peak.reading);
             if let Some(limit) = peak.limit {
@@ -583,6 +736,14 @@ fn heading(
 
 fn describe(ui: &mut Ui, r: &Reading) {
     ui.label(&r.label);
+    if r.id == "host:cpu" {
+        ui.weak("Загрузка на момент опроса датчиков. Значения по ядрам и потокам могут обновляться чаще.");
+    } else if r.group == Group::Cpu && r.id.starts_with("adl:") {
+        ui.label("Показание процессора передаёт драйвер Radeon.");
+        if r.measurement().1 == "МГц" {
+            ui.weak("AMD сообщает одну частоту CPU. Средняя частота рассчитывается по потокам ОС.");
+        }
+    }
     ui.label(&r.source);
     ui.weak(&r.id);
     ui.weak(format!("Замеров: {}", r.trend.len()));

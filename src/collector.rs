@@ -461,6 +461,7 @@ fn run_collector(
         .with_exe(UpdateKind::OnlyIfNotSet)
         .without_tasks();
     system.refresh_cpu_usage();
+    let mut cpu = Arc::new(crate::cpu::CpuInfo::detect(system.cpus()));
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh);
     thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     networks.refresh(true);
@@ -476,6 +477,9 @@ fn run_collector(
         }
         let tick = Instant::now();
         system.refresh_cpu_usage();
+        if !cpu.matches(system.cpus()) {
+            cpu = Arc::new(crate::cpu::CpuInfo::detect(system.cpus()));
+        }
         system.refresh_memory();
         system.refresh_processes_specifics(ProcessesToUpdate::All, true, process_refresh);
         networks.refresh(true);
@@ -602,13 +606,14 @@ fn run_collector(
             devices,
             disk_status,
             cpu_pct,
+            cpu: Arc::clone(&cpu),
             thermal: sensors,
             host_trends: host.readings.clone(),
             logical_cpu_count: system.cpus().len(),
             logical_cpus: system
                 .cpus()
                 .iter()
-                .take(4096)
+                .take(crate::cpu::MAX_LOGICAL)
                 .map(|cpu| {
                     valid_cpu
                         .then_some(cpu.usage())
@@ -856,7 +861,7 @@ mod tests {
                 }
                 assert_eq!(
                     snapshot.logical_cpus.len(),
-                    snapshot.logical_cpu_count.min(4096)
+                    snapshot.logical_cpu_count.min(crate::cpu::MAX_LOGICAL)
                 );
                 let logical_mean = crate::model::logical_cpu_average(&snapshot.logical_cpus)
                     .expect("logical CPU measurement unavailable");

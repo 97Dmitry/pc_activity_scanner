@@ -27,6 +27,8 @@ pub enum ThermalGroup {
 
 #[derive(Clone, Debug, Default)]
 pub struct ThermalReading {
+    /// Only set for temperatures explicitly tied to a package and core.
+    pub core: Option<crate::cpu::CoreId>,
     pub gpu_load: bool,
     pub extra: Option<(f64, &'static str)>,
     pub trend: Arc<[f64]>,
@@ -41,6 +43,18 @@ pub struct ThermalReading {
 impl ThermalReading {
     pub fn per_cpu_frequency(&self) -> bool {
         self.id.starts_with("cpufreq:") || self.id.starts_with("pdh:frequency:")
+    }
+    /// PDH instance names are node-local. Joining node zero to logical IDs
+    /// requires a verified single-node topology (see cpu::topology).
+    pub fn frequency_cpu(&self) -> Option<u32> {
+        if self.group != ThermalGroup::Cpu || !matches!(self.extra, Some((_, "МГц"))) {
+            return None;
+        }
+        self.id
+            .strip_prefix("cpufreq:")
+            .or_else(|| self.id.strip_prefix("pdh:frequency:0,"))?
+            .parse()
+            .ok()
     }
     pub fn measurement(&self) -> (Option<f64>, &'static str) {
         if let Some((v, u)) = self.extra {
@@ -173,6 +187,7 @@ impl ThermalSnapshot {
             };
             if row.label != last.label
                 || row.source != last.source
+                || row.core != last.core
                 || row.group != last.group
                 || row.measurement().1 != last.measurement().1
                 || row.trend.is_empty()
@@ -471,6 +486,15 @@ mod platform {
                     .into_owned()
             });
             let canonical = std::fs::canonicalize(&device).unwrap_or_else(|_| device.clone());
+            // coretemp documents temp1_label as "Package id N". Other chips
+            // (notably AMD Tctl, Tdie and Tccd*) do not identify a CPU core.
+            let package = if name == "coretemp" {
+                text(device.join("temp1_label"))
+                    .ok()
+                    .and_then(|label| label.strip_prefix("Package id ")?.parse::<u32>().ok())
+            } else {
+                None
+            };
             for input in entries(&device, &mut batch.notes) {
                 let Some(stem) = input
                     .file_name()
@@ -497,17 +521,45 @@ mod platform {
                     batch.notes.push("Достигнут лимит hwmon датчиков".into());
                     return valid_devices;
                 }
-                let label =
+                let channel =
                     text(device.join(format!("{stem}_label"))).unwrap_or_else(|_| stem.into());
+                let group = hwmon_group(&name);
+                let core = package.and_then(|package| {
+                    (unit == "°C").then_some(())?;
+                    Some(crate::cpu::CoreId {
+                        package,
+                        number: channel.strip_prefix("Core ")?.parse().ok()?,
+                    })
+                });
+                let label = if let Some(id) = core {
+                    format!("Ядро {} · пакет {}", id.number, id.package)
+                } else if let Some(package) = package
+                    && stem == "temp1"
+                {
+                    format!("Пакет CPU {package}")
+                } else if group == ThermalGroup::Cpu {
+                    format!("CPU · {channel}")
+                } else {
+                    format!("{name}: {channel}")
+                };
+                let source = if group == ThermalGroup::Cpu {
+                    format!("{name} · {channel} · {}", input.display())
+                } else {
+                    input.display().to_string()
+                };
+                let reading = ThermalReading {
+                    core,
+                    group,
+                    id: format!("hwmon:{}/{stem}", canonical.display()),
+                    label,
+                    source,
+                    ..Default::default()
+                };
                 if unit != "°C" {
                     if let Some(raw) = text(&input).ok().and_then(|v| v.parse::<i64>().ok()) {
                         batch.readings.push(ThermalReading {
-                            group: hwmon_group(&name),
-                            id: format!("hwmon:{}/{stem}", canonical.display()),
-                            label: format!("{name}: {label}"),
                             extra: Some((raw as f64 / scale, unit)),
-                            source: input.display().to_string(),
-                            ..Default::default()
+                            ..reading
                         });
                     }
                     continue;
@@ -529,14 +581,8 @@ mod platform {
                     valid_devices.push(canonical.clone());
                 }
                 batch.readings.push(ThermalReading {
-                    group: hwmon_group(&name),
-                    id: format!("hwmon:{}/{stem}", canonical.display()),
-                    label: format!("{name}: {label}"),
                     celsius: value,
-                    throttled: None,
-                    thermal_events: None,
-                    source: input.display().to_string(),
-                    ..Default::default()
+                    ..reading
                 });
             }
         }
@@ -610,7 +656,7 @@ mod platform {
                 batch.readings.push(ThermalReading {
                     group: ThermalGroup::Cpu,
                     id: format!("cpufreq:{number}"),
-                    label: format!("CPU {number} · Частота cpufreq"),
+                    label: format!("CPU {number} · Частота"),
                     extra: Some((khz as f64 / 1000., "МГц")),
                     source: path.display().to_string(),
                     ..Default::default()
@@ -703,6 +749,61 @@ mod platform {
         fn write(path: &Path, value: &str) {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, value).unwrap();
+        }
+        #[test]
+        fn coretemp_uses_the_package_of_its_own_device_and_keeps_raw_labels_searchable() {
+            let dir = tempfile::tempdir().unwrap();
+            for (n, driver, label) in [
+                (0, "coretemp", "Core 3"),
+                (1, "coretemp", "Core 3"),
+                (2, "k10temp", "Tccd1"),
+                (3, "k10temp", "Core 3"),
+            ] {
+                let chip = dir.path().join(format!("hwmon{n}"));
+                write(&chip.join("name"), driver);
+                write(&chip.join("temp1_input"), "68000");
+                write(&chip.join("temp1_label"), &format!("Package id {n}"));
+                write(&chip.join("temp2_input"), "52000");
+                write(&chip.join("temp2_label"), label);
+            }
+            let mut batch = Batch::default();
+            hwmon(dir.path(), &mut batch);
+            let rows: Vec<_> = batch
+                .readings
+                .iter()
+                .filter(|r| r.celsius == Some(52.))
+                .collect();
+            assert_eq!(rows[0].label, "Ядро 3 · пакет 0");
+            assert_eq!(rows[1].label, "Ядро 3 · пакет 1");
+            assert!(
+                batch
+                    .readings
+                    .iter()
+                    .any(|r| r.label == "Пакет CPU 0" && r.source.contains("Package id 0"))
+            );
+            assert!(rows[0].source.contains("Core 3"));
+            assert_eq!(
+                rows[0].core,
+                Some(crate::cpu::CoreId {
+                    package: 0,
+                    number: 3
+                })
+            );
+            assert_eq!(
+                rows[1].core,
+                Some(crate::cpu::CoreId {
+                    package: 1,
+                    number: 3
+                })
+            );
+            assert!(rows[2].core.is_none() && rows[3].core.is_none());
+            assert!(
+                batch
+                    .readings
+                    .iter()
+                    .filter(|r| r.celsius == Some(68.))
+                    .all(|r| r.core.is_none())
+            );
         }
         #[test]
         fn hwmon_scales_nonthermal_channels_without_treating_them_as_heat() {
@@ -992,6 +1093,12 @@ mod tests {
         };
         let mut current = sample(at + Duration::from_secs(5), "new", 42.);
         current.extend_trends(&sample(at, "old", 55.));
+        assert_eq!(&*current.readings[0].trend, &[42.]);
+        current.readings[0].core = Some(crate::cpu::CoreId {
+            package: 0,
+            number: 1,
+        });
+        current.extend_trends(&sample(at, "new", 55.));
         assert_eq!(&*current.readings[0].trend, &[42.]);
     }
     #[test]

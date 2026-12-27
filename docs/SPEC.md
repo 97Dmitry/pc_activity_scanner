@@ -219,8 +219,8 @@ Acceptance criteria for [«Датчики»](https://www.figma.com/design/tFi7I9
 
 - The tab is reachable at 960×600. A long list scrolls; hovering a sensor
   reveals its full name, identifier and source. Overview does not duplicate it.
-- Ctrl+F focuses search. Match names, groups, IDs, sources and units without
-  regard to case. Reveal matching rows in collapsed groups temporarily.
+- Ctrl+F focuses search. Match CPU model, names, groups, IDs, sources and
+  units without regard to case. Reveal matching rows in collapsed groups temporarily.
   Clearing search restores group choices. Filter drive activity by device
   name or ID. Preserve the table query across visits to the comparison view.
 - Show CPU, GPU, RAM and drives vertically with values and inline trends
@@ -233,6 +233,23 @@ Acceptance criteria for [«Датчики»](https://www.figma.com/design/tFi7I9
 - Each component starts expanded. Clicking its header toggles the entire
   component for the session, including CPU frequencies and logical CPU bars
   or drive activity. Preserve independent group choices across tab changes.
+- The CPU header shows the model. Keep the full model, driver endpoint, PCI
+  address and channel ID available on hover. The summary prioritizes one CPU
+  temperature, power, utilization and mean logical clock, when available.
+  Distinguish the driver's CPU clock from the OS mean. Keep other readings
+  under «Ядра и датчики», and individual clock rows in numeric processor order.
+- Discover topology on the collector. Group OS threads by package and core on
+  Linux, or by Windows CPU sets when a single processor group and NUMA node
+  have a complete mapping. When uncertain, retain the individual readings
+  and omit the physical grid. Never pair neighboring thread numbers by guess.
+- Opening the core grid shows each core's mean thread utilization and reported
+  frequency or range. Each value requires all of that core's threads. Hovering
+  lists them and highlights their bars. Only a unique, explicit package/core
+  temperature may populate its tile. Keep package, CCD and zone values separate.
+  Closing the grid or filtering does not change recording or alert evaluation.
+- With more than four GPU readings, keep reported thermal flags visible and
+  prioritize loads and vendor temperatures. «Другие датчики GPU» exposes
+  the remaining channels. Include hidden readings in group peaks and search.
 - Readings include device identity, units, current, minimum, mean,
   maximum and a trend for the last 60 consecutive sensor samples. Reset on
   missing readings, identity/source/unit changes or gaps >12 s. Start new
@@ -246,9 +263,10 @@ Acceptance criteria for [«Датчики»](https://www.figma.com/design/tFi7I9
 - Accept Linux hwmon fan, voltage, frequency and power channels with native
   scales and NVMe/drivetemp readings. Windows queries storage temperature
   descriptors, processor frequency and WDDM adapter data. AMD ADL PMLog
-  exposes explicitly supported GPU, hotspot, VRAM and APU channels only.
-  NVIDIA uses NVML
-  from the installed driver. No third-party monitor or privileged helpers.
+  exposes explicitly supported channels only. Its CPU temperature, power
+  and clock belong to the CPU even when routed through Radeon. Keep GPU,
+  VRAM and SoC voltages separate from CPU voltage. NVIDIA uses NVML from
+  the installed driver. No third-party monitor or privileged helpers.
   Supplement temperatures with current collector CPU, RAM and disk metrics.
 - Configurable CPU/GPU/RAM/storage temperature rules and highlight use the
   group maximum in °C. In the unfiltered list show this current maximum

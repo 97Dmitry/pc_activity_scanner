@@ -131,6 +131,7 @@ pub struct Snapshot {
     pub devices: Vec<crate::metrics::DeviceRow>,
     pub disk_status: String,
     pub cpu_pct: f32,
+    pub cpu: std::sync::Arc<crate::cpu::CpuInfo>,
     pub logical_cpus: Vec<Option<f32>>,
     pub logical_cpu_count: usize,
     pub thermal: crate::thermal::ThermalSnapshot,

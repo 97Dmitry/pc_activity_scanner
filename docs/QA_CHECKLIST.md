@@ -210,13 +210,29 @@ This project is not declared production-ready until the following pass on actual
 
 ## Extended resources / stage 7
 
-- [ ] On «Датчики» at 960×600, check all four primary groups without clicks,
-  one bar per logical CPU (16 visible) and independent scrolling on both sides.
+- [ ] On «Датчики» at 960×600, 1366×768 and 1440×900, check all four primary
+  groups without clicks, one bar per logical CPU (16 visible) and independent
+  scrolling on both sides.
+- [ ] On a Ryzen APU, verify the CPU model, temperature, power, utilization
+  and mean clock on the first screen. Hover for the full model, Radeon source
+  and PCI address. Check that CPU rows and chart labels use short names.
+- [ ] Open «Ядра и датчики». Compare counts and thread assignments with the OS,
+  including non-adjacent siblings. Hover a core and check the right-hand
+  highlights, arithmetic mean and clock range. Expand logical clocks and check
+  numeric order, individual graphs and the separate AMD CPU clock.
+- [ ] Check an incomplete topology, a missing thread sample and a missing
+  clock. Keep available values; unknowns stay «—». Verify Linux `coretemp`
+  package/core matches, duplicate IDs and a system with only package or CCD
+  temperatures. No per-core temperature is inferred from those readings.
+- [ ] On a hybrid GPU host expand «Другие датчики GPU». Check GPU, VRAM and
+  SoC volts, where supported, and verify they never appear as CPU voltage.
+  Verify the peak includes hidden channels and thermal flags remain visible.
 - [ ] Collapse CPU and storage using their headers. Check that CPU bars,
   frequencies, thermal events and drive activity disappear. Switch tabs,
   return and expand each group independently. Restart with all groups open.
 - [ ] At 960×600 and 1440×900 use Ctrl+F to find a collapsed channel by name,
-  source, ID, group and unit. Check mixed case, no matches and drive IDs.
+  CPU model, PCI address, source, ID, group and unit. Check mixed case, no
+  matches and drive IDs.
   Click a reading, return, clear the query and check the original group state.
 - [ ] Compare the current group maximum, its sensor and source against the
   individual readings, also when collapsed. Check the lowest enabled °C
