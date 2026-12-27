@@ -1,18 +1,27 @@
-use super::{ACCENT, AMBER, COLORS, LINE, MUTED, PANEL, TEXT, cell};
+use super::{ACCENT, AMBER, COLORS, LINE, MUTED, PANEL, TEXT, cell, format_pct};
 use crate::{
     alerts::AlertConfig,
-    model::Snapshot,
-    thermal::{ThermalGroup as Group, ThermalReading as Reading},
+    metrics::DeviceRow,
+    model::{Snapshot, logical_cpu_average},
+    thermal::{FRESH_FOR, TREND_LIMIT, ThermalGroup as Group, ThermalReading as Reading},
 };
 use eframe::egui::{self, Color32, Rect, RichText, ScrollArea, Sense, Ui, pos2, vec2};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+mod comparison;
+#[cfg(test)]
+mod tests;
+use comparison::Comparison;
 
 const CPU_TITLE: &str = "Процессор";
+const FREQUENCY_TITLE: &str = "Частоты логических CPU";
+const STORAGE_TITLE: &str = "Накопители";
+const ACTIVITY_TITLE: &str = "Активность накопителей";
 const GROUPS: [(Group, &str); 8] = [
     (Group::Cpu, CPU_TITLE),
     (Group::Gpu, "Видеокарта"),
     (Group::Memory, "Оперативная память"),
-    (Group::Storage, "Накопители"),
+    (Group::Storage, STORAGE_TITLE),
     (Group::Board, "Материнская плата"),
     (Group::Other, "Другие датчики"),
     (Group::Zones, "Температурные зоны"),
@@ -20,53 +29,108 @@ const GROUPS: [(Group, &str); 8] = [
 ];
 
 #[derive(Clone, Default)]
-struct Comparison {
-    open: bool,
-    unit: &'static str,
-    selected: Vec<String>,
+struct Sensors {
+    search: String,
+    comparison: Comparison,
 }
 
-impl Comparison {
-    fn choose(&mut self, unit: &'static str, rows: &[&Reading]) {
-        self.unit = unit;
-        self.selected = rows
-            .iter()
-            .filter(|r| r.measurement().1 == unit && !r.trend.is_empty())
-            .take(2)
-            .map(|r| r.id.clone())
-            .collect();
-    }
-    fn reconcile(&mut self, rows: &[&Reading]) {
-        self.selected.retain(|id| {
-            rows.iter()
-                .any(|r| r.id == *id && r.measurement().1 == self.unit && !r.trend.is_empty())
-        });
-    }
+struct Readings<'a> {
+    snapshot: &'a Snapshot,
+    rows: Vec<&'a Reading>,
+    now: Instant,
+    live: bool,
+    compact: bool,
 }
 
 pub fn landing(ctx: &egui::Context) {
     ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<Comparison>(egui::Id::unique("sensor-comparison"))
+        d.get_temp_mut_or_default::<Sensors>(egui::Id::unique("sensors"))
+            .comparison
             .open = false
     });
 }
 
+// No collector repaint is guaranteed while paused. Each clock has its own
+// deadline, and a sample at exactly FRESH_FOR is still valid.
+fn live_until(ui: &Ui, at: Option<Instant>, now: Instant) -> bool {
+    let Some(left) = at.and_then(|at| FRESH_FOR.checked_sub(now.saturating_duration_since(at)))
+    else {
+        return false;
+    };
+    ui.ctx()
+        .request_repaint_after(left + Duration::from_millis(1));
+    true
+}
+
+fn search_field(ui: &mut Ui, query: &mut String) -> bool {
+    let clear = !query.is_empty();
+    let width = (ui.available_width() - if clear { 56. } else { 20. }).clamp(85., 315.);
+    let search = ui.add(
+        egui::TextEdit::singleline(query)
+            .hint_text(if width < 235. {
+                "Поиск · Ctrl+F"
+            } else {
+                "Датчик, ID, источник · Ctrl+F"
+            })
+            .desired_width(width)
+            .char_limit(128)
+            .margin(egui::Margin::symmetric(9, 6)),
+    );
+    if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+        search.request_focus();
+    }
+    if clear && ui.button("×").on_hover_text("Очистить поиск").clicked() {
+        query.clear();
+        search.request_focus();
+        return true;
+    }
+    search.changed()
+}
+
+fn matches(query: &str, fields: &[&str]) -> bool {
+    query.is_empty()
+        || fields
+            .iter()
+            .any(|text| text.to_lowercase().contains(query))
+}
+
+fn matches_reading(query: &str, r: &Reading) -> bool {
+    let alias = match r.group {
+        Group::Cpu => "CPU",
+        Group::Gpu => "GPU",
+        Group::Memory => "RAM",
+        _ => "",
+    };
+    matches(
+        query,
+        &[&r.label, &r.id, &r.source, r.measurement().1, alias],
+    ) || (r.per_cpu_frequency() && matches(query, &[FREQUENCY_TITLE]))
+        || GROUPS
+            .iter()
+            .any(|(group, title)| r.group == *group && matches(query, &[title]))
+}
+
 pub fn show(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig) {
-    let now = Instant::now();
+    show_at(ui, s, alerts, Instant::now());
+}
+
+fn show_at(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig, now: Instant) {
     let t = &s.thermal;
-    let fresh = t.fresh(now);
-    let live = s
-        .updated_at
-        .is_some_and(|at| now.saturating_duration_since(at).as_secs_f64() <= 12.);
+    let fresh = live_until(ui, t.updated_at, now);
+    let live = live_until(ui, s.updated_at, now);
     let compact = ui.available_height() < 660. || ui.available_width() < 960.;
-    let key = egui::Id::unique("sensor-comparison");
-    let mut compare = ui.data(|d| d.get_temp::<Comparison>(key).unwrap_or_default());
-    let rows: Vec<_> = t
-        .readings
-        .iter()
-        .chain(&s.host_trends)
-        .filter(|_| fresh)
-        .collect();
+    let key = egui::Id::unique("sensors");
+    let mut state = ui.data(|d| d.get_temp::<Sensors>(key).unwrap_or_default());
+    let compare = &mut state.comparison;
+    let mut rows: Vec<_> = Vec::new();
+    if fresh {
+        rows.extend(t.readings.iter().chain(&s.host_trends));
+        // Expiry during pause hides old values without forgetting the selection.
+        compare.reconcile(&rows);
+        if !live {
+            rows.truncate(t.readings.len());
+        }
+    }
     let mut units = Vec::new();
     for r in &rows {
         let u = r.measurement().1;
@@ -74,36 +138,32 @@ pub fn show(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig) {
             units.push(u);
         }
     }
-    if fresh {
-        compare.reconcile(&rows);
-    }
+    units.sort_unstable_by_key(|&unit| (unit != "°C", unit));
+    let mut reset_scroll = false;
     ui.horizontal(|ui| {
         ui.label(
-            RichText::new(if !compare.open {
-                "Датчики"
-            } else if compare.unit == "°C" {
-                "Температуры"
-            } else {
+            RichText::new(if compare.open {
                 "Сравнение датчиков"
+            } else {
+                "Датчики"
             })
             .strong()
             .size(if compact { 24. } else { 30. }),
         );
         match t.updated_at {
             None => {
-                ui.weak("Ожидание первого измерения…");
+                ui.weak("Ждём первый замер");
             }
             Some(_) if !fresh => {
                 ui.colored_label(AMBER, "Показания устарели");
             }
+            Some(_) if !t.readings.iter().any(|r| r.celsius.is_some()) => {
+                ui.weak("Температуры недоступны").on_hover_text(&t.status);
+            }
             Some(at) => {
-                ui.weak(format!(
-                    "Обновлено {:.0} с назад",
-                    now.saturating_duration_since(at).as_secs_f64()
-                ));
-                if !compact {
-                    ui.weak(" ·  До 60 последних замеров");
-                }
+                let age = now.saturating_duration_since(at);
+                ui.weak(format!("Обновлено {} с назад", age.as_secs()));
+                ui.ctx().request_repaint_after(Duration::from_secs(age.as_secs() + 1) - age);
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -117,28 +177,34 @@ pub fn show(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig) {
             {
                 compare.open = true;
                 if !units.contains(&compare.unit) {
-                    compare.choose(
-                        if units.contains(&"°C") {
-                            "°C"
-                        } else {
-                            units[0]
-                        },
-                        &rows,
-                    );
+                    compare.choose(units[0], &rows);
                 }
             }
             ui.menu_button("Источники", |ui| {
                 ui.set_width(340.);
                 ui.label(&t.status);
                 ui.label(&s.disk_status);
-                ui.weak("Статистика за последние 60 последовательных замеров.");
+                ui.weak(format!("Статистика за последние {TREND_LIMIT} последовательных замеров. После пропуска отсчёт начинается заново."));
             });
+            if !compare.open {
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.add_space((ui.available_width() - 360.).max(0.));
+                    reset_scroll = search_field(ui, &mut state.search);
+                });
+            }
         });
     });
     ui.add_space(if compact { 4. } else { 14. });
     if compare.open {
         compare.show(ui, &rows, &units);
     } else {
+        let data = Readings {
+            snapshot: s,
+            rows,
+            now,
+            live,
+            compact,
+        };
         let height = ui.available_height();
         let width = ui.available_width();
         let show_cores = !collapsed(ui, CPU_TITLE);
@@ -153,7 +219,7 @@ pub fn show(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig) {
         ui.horizontal_top(|ui| {
             let vertical = egui::Layout::top_down(egui::Align::Min);
             ui.allocate_ui_with_layout(vec2(main_width, height), vertical, |ui| {
-                table(ui, s, alerts, &rows, live, compact);
+                table(ui, &data, alerts, &mut state, reset_scroll);
             });
             if show_cores {
                 ui.allocate_ui_with_layout(vec2(side, height), vertical, |ui| {
@@ -162,7 +228,7 @@ pub fn show(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig) {
             }
         });
     }
-    ui.data_mut(|d| d.insert_temp(key, compare));
+    ui.data_mut(|d| d.insert_temp(key, state));
 }
 
 fn band(ui: &mut Ui, h: f32, color: Color32) -> Rect {
@@ -175,18 +241,37 @@ fn cores(ui: &mut Ui, s: &Snapshot, live: bool, compact: bool) {
     ui.spacing_mut().item_spacing.y = 0.;
     let r = band(ui, if compact { 30. } else { 40. }, LINE);
     let size = if compact { 13. } else { 15. };
-    cell(ui, r, "Загрузка CPU", false, size, TEXT);
     let valid = live && s.sample_seconds > 0. && s.sample_seconds <= 15.;
+    let n = s.logical_cpus.len();
+    let count = s.logical_cpu_count;
+    let title = if n < count {
+        format!("CPU · {n} из {count}")
+    } else {
+        format!("Загрузка CPU · {count}")
+    };
+    let mean = if valid && n == count {
+        logical_cpu_average(&s.logical_cpus)
+    } else {
+        None
+    };
+    let mut name = r;
+    name.max.x -= 84.;
+    cell(ui, name, &title, false, size, TEXT);
     cell(
         ui,
-        r,
-        &format!("{} CPU", s.logical_cpu_count),
+        r.with_min_x(name.right() + 4.),
+        &format!("Ср. {}", format_pct(mean)),
         true,
         size,
-        ACCENT,
+        if mean.is_some() { ACCENT } else { MUTED },
     );
+    ui.interact(r, ui.scope_id().with("cpu-mean"), Sense::hover())
+        .on_hover_ui(|ui| {
+            ui.label(format!("Среднее по логическим CPU: {}", format_pct(mean)));
+            let total = (valid && s.cpu_pct.is_finite()).then_some(s.cpu_pct);
+            ui.label(format!("Общая загрузка CPU: {}", format_pct(total)));
+        });
     let h = ((ui.available_height() - 2.) / 16.).clamp(23., 48.);
-    let n = s.logical_cpus.len();
     if n == 0 {
         ui.weak("Нет данных по ядрам");
         return;
@@ -231,91 +316,148 @@ fn cores(ui: &mut Ui, s: &Snapshot, live: bool, compact: bool) {
         });
 }
 
-fn table(
-    ui: &mut Ui,
-    s: &Snapshot,
-    alerts: &AlertConfig,
-    rows: &[&Reading],
-    live: bool,
-    compact: bool,
-) {
+fn threshold(alerts: &AlertConfig, group: Group) -> Option<f64> {
+    alerts
+        .rules
+        .iter()
+        .filter(|rule| alerts.enabled && rule.enabled && rule.metric.group() == Some(group))
+        .map(|rule| rule.threshold)
+        .reduce(f64::min)
+}
+
+fn empty_message(data: &Readings<'_>, searching: bool) -> &'static str {
+    let t = &data.snapshot.thermal;
+    if t.updated_at.is_none() {
+        "Ожидание первого замера"
+    } else if !t.fresh(data.now) {
+        "Показания устарели"
+    } else if searching {
+        "Совпадений нет. Измените или очистите поиск."
+    } else {
+        "Нет доступных показаний"
+    }
+}
+
+fn table(ui: &mut Ui, data: &Readings<'_>, alerts: &AlertConfig, state: &mut Sensors, reset: bool) {
+    let s = data.snapshot;
+    let compact = data.compact;
+    let query = state.search.trim().to_lowercase();
+    let searching = !query.is_empty();
+    // Filtering and collapsing groups must not shift peaks on the time axis.
+    let samples = data.rows.iter().map(|r| r.trend.len()).max().unwrap_or(0);
+    let rows: Vec<_> = data
+        .rows
+        .iter()
+        .copied()
+        .filter(|r| matches_reading(&query, r))
+        .collect();
+    let devices: Vec<_> = s
+        .devices
+        .iter()
+        .filter(|d| data.live && matches(&query, &[&d.name, &d.id, STORAGE_TITLE, ACTIVITY_TITLE]))
+        .collect();
     ui.spacing_mut().item_spacing.y = 0.;
     let h = if compact { 33. } else { 45. };
     let header = band(ui, if compact { 30. } else { 40. }, LINE);
     columns(ui, header, None, MUTED, false, compact);
-    ScrollArea::vertical()
+    if searching && rows.is_empty() && devices.is_empty() {
+        let r = band(ui, h, PANEL);
+        cell(ui, r, empty_message(data, true), false, 14., MUTED);
+        return;
+    }
+    let mut scroll = ScrollArea::vertical()
         .id_salt("sensor-rows")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let mut cpu_open = true;
-            let mut storage_open = true;
-            for (i, (group, name)) in GROUPS.into_iter().enumerate() {
-                if group == Group::Events && !cpu_open {
-                    continue;
-                }
-                let readings = rows
-                    .iter()
-                    .copied()
-                    .filter(|r| r.group == group && !r.per_cpu_frequency());
-                if i >= 4 && readings.clone().next().is_none() {
-                    continue;
-                }
-                let color = COLORS[i % 4];
-                if !heading(ui, name, color, h) {
-                    match group {
-                        Group::Cpu => cpu_open = false,
-                        Group::Storage => storage_open = false,
-                        _ => {}
-                    }
-                    continue;
-                }
-                if group == Group::Zones {
-                    ui.weak("Зона ACPI не обязательно соответствует процессору.");
-                }
-                if group == Group::Events {
-                    ui.weak("За интервал. Не показывает, активен ли троттлинг сейчас.");
-                }
-                let mut empty = true;
-                for reading in readings {
-                    empty = false;
-                    let warning = alerts.enabled
-                        && reading.celsius.is_some_and(|v| {
-                            alerts.rules.iter().any(|a| {
-                                a.enabled && a.metric.group() == Some(group) && v >= a.threshold
-                            })
-                        });
-                    reading_row(ui, reading, color, warning, h, compact);
-                }
-                if empty && group == Group::Storage && live && !s.devices.is_empty() {
-                    disk_table(ui, s, h);
-                } else if empty {
-                    let r = band(ui, h, PANEL);
-                    cell(ui, r, "Нет доступных показаний", false, 14., MUTED);
-                }
+        .auto_shrink([false, false]);
+    if reset {
+        scroll = scroll.vertical_scroll_offset(0.);
+    }
+    scroll.show(ui, |ui| {
+        let mut cpu_open = true;
+        let mut storage_open = true;
+        for (i, (group, name)) in GROUPS.into_iter().enumerate() {
+            if group == Group::Events && !cpu_open {
+                continue;
             }
-            if storage_open
-                && live
-                && !s.devices.is_empty()
-                && rows.iter().any(|r| r.group == Group::Storage)
-                && heading(ui, "Активность накопителей", AMBER, h)
+            let readings = rows
+                .iter()
+                .copied()
+                .filter(|r| r.group == group && !r.per_cpu_frequency());
+            if (i >= 4 || searching)
+                && readings.clone().next().is_none()
+                && (group != Group::Storage || devices.is_empty())
             {
-                disk_table(ui, s, h);
+                continue;
             }
-            let freq = rows.iter().copied().filter(|r| r.per_cpu_frequency());
-            if cpu_open
-                && freq.clone().next().is_some()
-                && heading(ui, "Частоты логических CPU", ACCENT, h)
-            {
-                for r in freq {
-                    reading_row(ui, r, ACCENT, false, h, compact);
+            let color = COLORS[i % 4];
+            let limit = threshold(alerts, group);
+            let peak = s
+                .thermal
+                .hottest_reading(group, data.now)
+                .map(|(reading, value)| Peak {
+                    reading,
+                    value,
+                    limit,
+                });
+            if !heading(ui, name, color, h, searching, peak) {
+                match group {
+                    Group::Cpu => cpu_open = false,
+                    Group::Storage => storage_open = false,
+                    _ => {}
                 }
+                continue;
             }
-        });
+            if group == Group::Zones {
+                ui.weak("Зона ACPI не обязательно соответствует процессору.");
+            }
+            if group == Group::Events {
+                ui.weak("За интервал. Не показывает, активен ли троттлинг сейчас.");
+            }
+            let mut empty = true;
+            for reading in readings {
+                empty = false;
+                let warning = reading
+                    .celsius
+                    .zip(limit)
+                    .is_some_and(|(value, limit)| value >= limit);
+                reading_row(
+                    ui,
+                    reading,
+                    color,
+                    warning,
+                    h,
+                    samples,
+                    &mut state.comparison,
+                );
+            }
+            if empty && group == Group::Storage && !devices.is_empty() {
+                disk_table(ui, &devices, h);
+            } else if empty {
+                let r = band(ui, h, PANEL);
+                cell(ui, r, empty_message(data, false), false, 14., MUTED);
+            }
+        }
+        if storage_open
+            && !devices.is_empty()
+            && rows.iter().any(|r| r.group == Group::Storage)
+            && heading(ui, ACTIVITY_TITLE, AMBER, h, searching, None)
+        {
+            disk_table(ui, &devices, h);
+        }
+        let freq = rows.iter().copied().filter(|r| r.per_cpu_frequency());
+        if cpu_open
+            && freq.clone().next().is_some()
+            && heading(ui, FREQUENCY_TITLE, ACCENT, h, searching, None)
+        {
+            for r in freq {
+                reading_row(ui, r, ACCENT, false, h, samples, &mut state.comparison);
+            }
+        }
+    });
 }
 
-fn disk_table(ui: &mut Ui, s: &Snapshot, h: f32) {
+fn disk_table(ui: &mut Ui, devices: &[&DeviceRow], h: f32) {
     use crate::metrics::MetricKind::{DiskActive, IoRead, IoWrite};
-    for device in std::iter::once(None).chain(s.devices.iter().map(Some)) {
+    for device in std::iter::once(None).chain(devices.iter().copied().map(Some)) {
         let r = band(ui, h * 0.83, if device.is_some() { PANEL } else { LINE });
         if !ui.is_rect_visible(r) {
             continue;
@@ -363,24 +505,44 @@ fn collapsed(ui: &Ui, title: &str) -> bool {
     })
 }
 
-fn heading(ui: &mut Ui, title: &str, color: Color32, h: f32) -> bool {
+struct Peak<'a> {
+    reading: &'a Reading,
+    value: f64,
+    limit: Option<f64>,
+}
+
+fn heading(
+    ui: &mut Ui,
+    title: &str,
+    color: Color32,
+    h: f32,
+    searching: bool,
+    peak: Option<Peak<'_>>,
+) -> bool {
     let r = band(ui, h * 0.86, ui.visuals().panel_fill);
     let full = r.expand2(vec2(12., 0.));
+    let size = if h < 40. { 14. } else { 16. };
+    ui.painter()
+        .vline(r.left() - 10., r.shrink(5.).y_range(), (3., color));
+    if searching {
+        // Reveal matches in collapsed groups without overwriting the user's choices.
+        cell(ui, r, title, false, size, color);
+        return true;
+    }
     let id = egui::Id::unique(("sensor-group", title));
     let mut open = !collapsed(ui, title);
     let response = ui
         .interact(full, id, Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
     if response.clicked() {
         open = !open;
         ui.data_mut(|d| d.insert_temp(id, !open));
         ui.request_repaint();
     }
-    if response.hovered() {
+    if response.hovered() || response.has_focus() {
         ui.painter().rect_filled(full, 0, LINE);
     }
-    ui.painter()
-        .vline(r.left() - 10., r.shrink(5.).y_range(), (3., color));
     let c = r.left_center() + vec2(5., 0.);
     let points = if open {
         vec![c + vec2(-5., -3.), c + vec2(5., -3.), c + vec2(0., 4.)]
@@ -392,42 +554,128 @@ fn heading(ui: &mut Ui, title: &str, color: Color32, h: f32) -> bool {
         color,
         egui::Stroke::NONE,
     ));
-    cell(
-        ui,
-        r.with_min_x(r.left() + 18.),
-        title,
-        false,
-        if h < 40. { 14. } else { 16. },
-        color,
-    );
+    let mut name = r.with_min_x(r.left() + 18.);
+    if let Some(peak) = peak {
+        name.max.x = r.left() + r.width() * 0.36;
+        let mut sensor = r.with_min_x(name.right() + 10.);
+        sensor.max.x -= 164.;
+        let warning = peak.limit.is_some_and(|limit| peak.value >= limit);
+        cell(ui, sensor, &peak.reading.label, true, size - 1., MUTED);
+        cell(
+            ui,
+            r.with_min_x(sensor.right() + 6.),
+            &format!("Макс. сейчас: {:.1} °C", peak.value),
+            true,
+            size,
+            if warning { Color32::LIGHT_RED } else { color },
+        );
+        response.on_hover_ui(|ui| {
+            ui.strong(format!("Максимум сейчас: {:.1} °C", peak.value));
+            describe(ui, peak.reading);
+            if let Some(limit) = peak.limit {
+                ui.label(format!("Подсветка от {limit:.1} °C"));
+            }
+        });
+    }
+    cell(ui, name, title, false, size, color);
     open
 }
 
-fn reading_row(ui: &mut Ui, r: &Reading, color: Color32, warning: bool, h: f32, compact: bool) {
-    let rect = band(ui, h, PANEL);
+fn describe(ui: &mut Ui, r: &Reading) {
+    ui.label(&r.label);
+    ui.label(&r.source);
+    ui.weak(&r.id);
+    ui.weak(format!("Замеров: {}", r.trend.len()));
+}
+
+fn reading_row(
+    ui: &mut Ui,
+    r: &Reading,
+    color: Color32,
+    warning: bool,
+    h: f32,
+    samples: usize,
+    compare: &mut Comparison,
+) {
+    let rect = band(ui, h + if r.throttled.is_some() { 19. } else { 0. }, PANEL);
     if ui.is_rect_visible(rect) {
-        columns(ui, rect, Some(r), color, warning, compact);
+        let full = rect.expand2(vec2(12., 0.));
+        let mut values = rect;
+        values.max.y = values.top() + h;
+        let available = !r.trend.is_empty();
+        let selected = compare.index(r);
+        let response = ui.interact(
+            full,
+            ui.scope_id()
+                .with((&r.id, &r.label, &r.source, r.measurement().1)),
+            if available {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        if available && (response.hovered() || response.has_focus()) {
+            ui.painter()
+                .rect_filled(full, 0, ui.visuals().faint_bg_color);
+        }
+        if let Some(slot) = selected {
+            ui.painter()
+                .circle_filled(values.left_center() - vec2(6., 0.), 3.5, COLORS[slot]);
+        }
+        columns(
+            ui,
+            values,
+            Some((r, samples)),
+            selected.map_or(color, |i| COLORS[i]),
+            warning,
+            h < 40.,
+        );
+        if let Some(active) = r.throttled {
+            let (text, color) = if active {
+                ("Тепловой троттлинг активен", AMBER)
+            } else {
+                ("Тепловой троттлинг неактивен", MUTED)
+            };
+            let status = Rect::from_min_max(pos2(rect.left(), values.bottom() - 6.), rect.max);
+            cell(ui, status, text, false, 13., color);
+        }
         ui.painter()
             .hline(rect.x_range(), rect.bottom(), (1., LINE));
-        ui.interact(rect, ui.scope_id().with(&r.id), Sense::hover())
-            .on_hover_text(format!(
-                "{}\n{}\n{}\nЗамеров: {}",
-                r.label,
-                r.id,
-                r.source,
-                r.trend.len()
-            ));
-    }
-    if let Some(active) = r.throttled {
-        if active {
-            ui.colored_label(AMBER, "Тепловой троттлинг активен");
-        } else {
-            ui.weak("Тепловой троттлинг неактивен");
+        let response = response.on_hover_ui(|ui| {
+            describe(ui, r);
+            if available {
+                ui.colored_label(ACCENT, compare.action(r));
+            }
+        });
+        if available {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &r.label));
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                compare.open_reading(r);
+                ui.request_repaint();
+            }
         }
     }
 }
 
-fn columns(ui: &Ui, r: Rect, row: Option<&Reading>, color: Color32, warning: bool, compact: bool) {
+fn precision(unit: &str) -> usize {
+    match unit {
+        "В" => 3,
+        "МГц" | "раз" | "об/мин" => 0,
+        _ => 1,
+    }
+}
+
+fn columns(
+    ui: &Ui,
+    r: Rect,
+    row: Option<(&Reading, usize)>,
+    color: Color32,
+    warning: bool,
+    compact: bool,
+) {
     let size = if compact { 13. } else { 15. };
     let part = |a: f32, b: f32| {
         Rect::from_min_max(
@@ -438,20 +686,16 @@ fn columns(ui: &Ui, r: Rect, row: Option<&Reading>, color: Color32, warning: boo
     cell(
         ui,
         part(0., 0.26),
-        row.map_or("Датчик", |r| &r.label),
+        row.map_or("Датчик", |(r, _)| &r.label),
         false,
         size,
         if row.is_some() { TEXT } else { MUTED },
     );
     let mut labels = ["Сейчас", "Мин.", "Среднее", "Макс."].map(str::to_owned);
     let chart = part(0.835, 1.).shrink2(vec2(0., 8.));
-    if let Some(row) = row {
+    if let Some((row, samples)) = row {
         let (current, u) = row.measurement();
-        let precision = match u {
-            "В" => 3,
-            "МГц" | "раз" | "об/мин" => 0,
-            _ => 1,
-        };
+        let precision = precision(u);
         let t = &row.trend;
         labels = std::array::from_fn(|_| "—".into());
         if let Some(v) = current {
@@ -467,7 +711,7 @@ fn columns(ui: &Ui, r: Rect, row: Option<&Reading>, color: Color32, warning: boo
             {
                 *label = format!("{v:.precision$}");
             }
-            draw(ui, chart, t, color, min, max);
+            comparison::sparkline(ui, chart, t, samples, color, min, max);
         }
     } else {
         cell(ui, chart, "График", true, size, MUTED);
@@ -485,302 +729,4 @@ fn columns(ui: &Ui, r: Rect, row: Option<&Reading>, color: Color32, warning: boo
         };
         cell(ui, part(a, b), &labels[i], true, size, c);
     }
-}
-
-impl Comparison {
-    fn show(&mut self, ui: &mut Ui, rows: &[&Reading], units: &[&'static str]) {
-        ui.horizontal_wrapped(|ui| {
-            for &unit in units {
-                if ui.selectable_label(self.unit == unit, unit).clicked() && unit != self.unit {
-                    self.choose(unit, rows);
-                }
-            }
-            ui.weak("До 4 датчиков с одинаковыми единицами · последние 60 замеров");
-        });
-        let lines: Vec<_> = self
-            .selected
-            .iter()
-            .filter_map(|id| rows.iter().find(|r| r.id == *id))
-            .collect();
-        let values = lines.iter().flat_map(|r| r.trend.iter().copied());
-        let min = values.clone().fold(f64::INFINITY, f64::min);
-        let max = values.fold(f64::NEG_INFINITY, f64::max);
-        let h = ui.available_height() * 0.48;
-        let r = band(ui, h, PANEL);
-        if lines.is_empty() {
-            cell(
-                ui,
-                r,
-                if units.is_empty() {
-                    "Нет доступных замеров"
-                } else {
-                    "Добавьте датчик из списка ниже"
-                },
-                false,
-                16.,
-                MUTED,
-            );
-        } else {
-            let pad = ((max - min) * 0.1).max(0.1);
-            let (lo, hi) = (min - pad, max + pad);
-            let area = Rect::from_min_max(r.min + vec2(104., 18.), r.max - vec2(8., 30.));
-            for i in 0..=4 {
-                let f = i as f32 / 4.;
-                let y = area.bottom() - area.height() * f;
-                ui.painter().hline(area.x_range(), y, (1., LINE));
-                let v = lo + (hi - lo) * f as f64;
-                cell(
-                    ui,
-                    Rect::from_center_size(pos2(r.left() + 45., y), vec2(90., 20.)),
-                    &format!("{v:.2} {}", self.unit),
-                    true,
-                    13.,
-                    MUTED,
-                );
-            }
-            for (i, r) in lines.iter().enumerate() {
-                draw(ui, area, &r.trend, COLORS[i], lo, hi);
-            }
-            cell(
-                ui,
-                Rect::from_min_max(pos2(area.left(), area.bottom()), r.max),
-                "59 замеров назад",
-                false,
-                13.,
-                MUTED,
-            );
-            cell(
-                ui,
-                Rect::from_min_max(pos2(area.left(), area.bottom()), r.max),
-                "Сейчас",
-                true,
-                13.,
-                MUTED,
-            );
-        }
-        ui.heading(format!("На графике: {} из 4", self.selected.len()));
-        ScrollArea::vertical()
-            .id_salt(("sensor-options", self.unit))
-            .show(ui, |ui| {
-                for r in rows
-                    .iter()
-                    .filter(|r| r.measurement().1 == self.unit && !r.trend.is_empty())
-                {
-                    let index = self.selected.iter().position(|id| *id == r.id);
-                    let c = index.map_or(MUTED, |i| COLORS[i]);
-                    ui.horizontal(|ui| {
-                        let w = ui.available_width();
-                        let (area, response) =
-                            ui.allocate_exact_size(vec2(w * 0.42, 32.), Sense::hover());
-                        ui.painter()
-                            .circle_filled(area.left_center() + vec2(6., 0.), 4., c);
-                        cell(
-                            ui,
-                            Rect::from_min_max(area.min + vec2(20., 0.), area.max),
-                            &r.label,
-                            false,
-                            15.,
-                            TEXT,
-                        );
-                        response.on_hover_text(format!("{}\n{}\n{}", r.label, r.id, r.source));
-                        if let Some(v) = r.measurement().0 {
-                            ui.label(format!("{v:.2} {}", self.unit));
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(i) = index {
-                                if ui.button("Убрать").clicked() {
-                                    self.selected.remove(i);
-                                }
-                                ui.colored_label(c, "На графике");
-                            } else if ui
-                                .add_enabled(self.selected.len() < 4, egui::Button::new("Добавить"))
-                                .clicked()
-                            {
-                                self.selected.push(r.id.clone());
-                            }
-                        });
-                    });
-                }
-            });
-    }
-}
-
-fn draw(ui: &Ui, rect: Rect, values: &[f64], color: Color32, min: f64, max: f64) {
-    let points: Vec<_> = values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let y = if max > min {
-                (v - min) / (max - min)
-            } else {
-                0.5
-            };
-            pos2(
-                rect.right() - (values.len() - 1 - i) as f32 * rect.width() / 59.,
-                rect.bottom() - y as f32 * rect.height(),
-            )
-        })
-        .collect();
-    if let [pt] = points.as_slice() {
-        ui.painter().circle_filled(*pt, 2., color);
-    } else {
-        ui.painter().add(egui::Shape::line(points, (1.6, color)));
-    }
-}
-
-#[test]
-fn compact_sensor_table_and_sixteen_cpu_rows_are_visible_without_clicks() {
-    use egui::{Context, Pos2, RawInput, Shape};
-    let ctx = Context::default();
-    super::configure(&ctx);
-    let now = Instant::now();
-    let mut s = Snapshot {
-        updated_at: Some(now),
-        sample_seconds: 2.,
-        logical_cpus: vec![Some(40.); 16],
-        ..Default::default()
-    };
-    s.thermal.updated_at = Some(now);
-    for (i, (group, name)) in GROUPS[..4].iter().enumerate() {
-        for j in 0..[3, 3, 2, 2][i] {
-            s.thermal.readings.push(Reading {
-                group: *group,
-                label: format!("{name} {j}"),
-                id: format!("{i}:{j}"),
-                celsius: Some(43.),
-                trend: vec![43.].into(),
-                ..Default::default()
-            });
-        }
-    }
-    let mut output = ctx.run_ui(
-        RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(828., 540.))),
-            ..Default::default()
-        },
-        |ui| {
-            show(ui, &s, &AlertConfig::default());
-        },
-    );
-    output.textures_delta.clear();
-    let locate = |label: &str| {
-        output
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                Shape::Text(t)
-                    if t.galley.text() == label
-                        && shape.clip_rect.contains(t.pos)
-                        && shape.clip_rect.contains(t.pos + t.galley.size()) =>
-                {
-                    Some(t.pos)
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("not visible: {label}"))
-    };
-    let mut y = 0.;
-    for i in 0..16 {
-        let pos = locate(&format!("CPU {i}"));
-        assert!(pos.x > 550. && pos.y > y);
-        y = pos.y;
-    }
-    for (_, title) in &GROUPS[..4] {
-        assert!(locate(title).x < 100.);
-    }
-    locate("Накопители 1");
-}
-
-#[test]
-fn collapsing_cpu_hides_all_cpu_sections_and_restores_them() {
-    let ctx = egui::Context::default();
-    super::configure(&ctx);
-    let mut s = Snapshot {
-        logical_cpus: vec![Some(42.)],
-        ..Default::default()
-    };
-    s.thermal.updated_at = Some(Instant::now());
-    s.thermal.readings.push(Reading {
-        group: Group::Cpu,
-        id: "cpufreq:0".into(),
-        label: "Frequency".into(),
-        ..Default::default()
-    });
-    let frame = |events| {
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(828., 540.))),
-                events,
-                ..Default::default()
-            },
-            |ui| show(ui, &s, &AlertConfig::default()),
-        );
-        out.textures_delta.clear();
-        out.shapes
-            .iter()
-            .filter_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) => {
-                    Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
-                }
-                _ => None,
-            })
-            .collect::<std::collections::HashMap<_, _>>()
-    };
-    let pos = frame(vec![])["Процессор"];
-    for open in [false, true] {
-        for pressed in [true, false] {
-            frame(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    pressed,
-                    button: egui::PointerButton::Primary,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ]);
-        }
-        let screen = frame(vec![]);
-        assert!(screen.contains_key("Процессор") && screen.contains_key("Видеокарта"));
-        for label in ["CPU 0", "Частоты логических CPU", "Frequency"] {
-            assert_eq!(screen.contains_key(label), open, "{label}");
-        }
-    }
-}
-
-#[test]
-fn hide_immediately_after_freshness_limit() {
-    use std::time::Duration;
-    let at = Instant::now();
-    let t = crate::thermal::ThermalSnapshot {
-        updated_at: Some(at),
-        ..Default::default()
-    };
-    assert!(t.fresh(at + Duration::from_secs(12)));
-    assert!(!t.fresh(at + Duration::from_millis(12001)));
-}
-
-#[test]
-fn changing_sensor_unit_or_losing_a_channel_drops_incompatible_lines() {
-    let mut c = Comparison::default();
-    let mut a = Reading {
-        id: "a".into(),
-        celsius: Some(35.),
-        trend: vec![35.].into(),
-        ..Default::default()
-    };
-    let b = Reading {
-        id: "b".into(),
-        extra: Some((34., "%")),
-        trend: vec![34.].into(),
-        ..Default::default()
-    };
-    c.choose("°C", &[&a, &b]);
-    assert_eq!(c.selected, ["a"]);
-    a.extra = Some((123., "МГц"));
-    c.reconcile(&[&a, &b]);
-    assert!(c.selected.is_empty());
-    c.choose("%", &[&a, &b]);
-    assert_eq!(c.selected, ["b"]);
-    c.reconcile(&[&a]);
-    assert!(c.selected.is_empty());
 }
