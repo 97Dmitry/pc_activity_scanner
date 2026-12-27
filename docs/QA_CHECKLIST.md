@@ -215,14 +215,27 @@ This project is not declared production-ready until the following pass on actual
 - [ ] Collapse CPU and storage using their headers. Check that CPU bars,
   frequencies, thermal events and drive activity disappear. Switch tabs,
   return and expand each group independently. Restart with all groups open.
-- [ ] In «Сравнить датчики» add/remove lines, switch units and lose a channel.
-  Verify
-  min/mean/max and trends reset after loss and roll over after 60 samples.
+- [ ] At 960×600 and 1440×900 use Ctrl+F to find a collapsed channel by name,
+  source, ID, group and unit. Check mixed case, no matches and drive IDs.
+  Click a reading, return, clear the query and check the original group state.
+- [ ] Compare the current group maximum, its sensor and source against the
+  individual readings, also when collapsed. Check the lowest enabled °C
+  threshold, disabled alerts and the independent historical maximum column.
+- [ ] In «Сравнить датчики» filter the candidate list, add four lines and try
+  a fifth. Remove a line, refill its slot and check remaining colors in the
+  legend and table. Switch units and lose a channel.
+- [ ] Hover first/last samples and a short series next to a longer one. Check
+  values for the same poll, «—» before the short series starts, and flat lines.
+  Verify min/mean/max reset after a lost or replaced source and roll over after
+  60 samples. Skip a sensor poll in the collector and check host alignment.
+- [ ] Pause without moving the pointer. Check the graph, table, CPU bars and
+  drive activity expire after their respective 12 s deadlines. Resume and
+  verify fresh readings and colors for channels still present.
 - [ ] Compare WDDM, AMD PMLog, PDH frequency and PhysicalDrive readings with
   available hardware; check Linux hwmon units and cpufreq. Verify °C alerts
   and highlighting, including missing readings and repeated collector ticks.
 - [ ] Verify component groups, sensor labels and °C units;
-  ACPI zones stay separate from CPU. Pause until readings expire and resume.
+  ACPI zones stay separate from CPU. Check waiting, unavailable and stale states.
   Unavailable/unsupported/analog-with-unknown-unit inputs remain unknown.
 - [ ] Compare NVIDIA temperature with the same native tool. Only explicit
   thermal slowdown flags produce current thermal state; generic power-related

@@ -219,10 +219,15 @@ Acceptance criteria for [«Датчики»](https://www.figma.com/design/tFi7I9
 
 - The tab is reachable at 960×600. A long list scrolls; hovering a sensor
   reveals its full name, identifier and source. Overview does not duplicate it.
+- Ctrl+F focuses search. Match names, groups, IDs, sources and units without
+  regard to case. Reveal matching rows in collapsed groups temporarily.
+  Clearing search restores group choices. Filter drive activity by device
+  name or ID. Preserve the table query across visits to the comparison view.
 - Show CPU, GPU, RAM and drives vertically with values and inline trends
   immediately. Keep a separately scrollable column with one labelled usage
-  bar per logical processor. Put comparison in a separate view with explicit
-  add/remove actions for up to four same-unit readings. Keep other
+  bar per logical processor and show the mean only for a complete, valid set.
+  Put comparison in a separate view with explicit add/remove actions for up
+  to four same-unit readings. Keep other
   groups conditional. Classify by source/driver or hardware identifier, never
   free-form label. ACPI stays in zones even when the label mentions CPU.
 - Each component starts expanded. Clicking its header toggles the entire
@@ -230,7 +235,14 @@ Acceptance criteria for [«Датчики»](https://www.figma.com/design/tFi7I9
   or drive activity. Preserve independent group choices across tab changes.
 - Readings include device identity, units, current, minimum, mean,
   maximum and a trend for the last 60 consecutive sensor samples. Reset on
-  missing readings, identity/unit changes or gaps >12 s. No per-repaint samples.
+  missing readings, identity/source/unit changes or gaps >12 s. Start new
+  collector trends after a skipped sensor poll. No per-repaint samples.
+- Clicking a measured row opens its graph. Changing units starts a new
+  selection. A fifth reading cannot displace an existing line. Mark selected
+  rows in the table and keep each remaining line's color after removal.
+  Search below the chart filters only available additions. Span the actual
+  number of polls; snap the cursor to one poll for all values. Right-align
+  shorter trends and display «—» for missing points.
 - Accept Linux hwmon fan, voltage, frequency and power channels with native
   scales and NVMe/drivetemp readings. Windows queries storage temperature
   descriptors, processor frequency and WDDM adapter data. AMD ADL PMLog
@@ -239,13 +251,16 @@ Acceptance criteria for [«Датчики»](https://www.figma.com/design/tFi7I9
   from the installed driver. No third-party monitor or privileged helpers.
   Supplement temperatures with current collector CPU, RAM and disk metrics.
 - Configurable CPU/GPU/RAM/storage temperature rules and highlight use the
-  group maximum in °C. Repeated collector ticks on one sensor sample cannot
-  satisfy dwell. Missing/stale observations break continuity.
+  group maximum in °C. In the unfiltered list show this current maximum
+  and its sensor even in collapsed headers. Expose the source and lowest
+  enabled temperature threshold on hover. Repeated collector ticks on one
+  sensor sample cannot satisfy dwell. Missing/stale observations break continuity.
 - Show °C to one decimal, missing values as «—», and distinguish waiting for
   the first sample from a fresh sample with no temperatures. Preserve actual
   zero counts. Events are interval counts, never °C or active throttle flags.
 - A sample aged exactly 12 s remains visible. Any greater age, including during
-  pause, hides all sensor values until a fresh snapshot arrives.
+  pause without pointer movement, hides stale values until a fresh snapshot
+  arrives. Age sensor readings separately from live CPU bars and disk activity.
 
 
 Notification rules are explicitly enabled in settings; desktop delivery is a
