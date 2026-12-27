@@ -1,7 +1,7 @@
 //! Opt-in elevated ETW producer. The GUI never samples or waits for UAC/ETW.
 //! IPC accepts only bounded aggregate frames, never commands or packet contents.
 use super::windows_protocol::{self as protocol, Frame, MAX_MESSAGE, MAX_PROCESSES, Traffic};
-use super::{NetworkRate, NetworkSample};
+use super::{CaptureState, NetworkRate, NetworkSample};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
@@ -129,7 +129,7 @@ impl WindowsSession {
                 if let Err(error) = client(&state, epoch, &stop, &worker_name) {
                     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.epoch == epoch && !stop.load(Ordering::Acquire) {
-                        guard.is_available = false;
+                        guard.capture = CaptureState::Unavailable;
                         guard.rates.clear();
                         guard.status = format!("Windows ETW: {error}");
                     }
@@ -770,7 +770,7 @@ pub fn run_smoke_test() -> Result<(), String> {
     let pid = unsafe { GetCurrentProcessId() };
     let collect = |phase: &str| -> Result<((u64, u64), usize), String> {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if !guard.is_available {
+        if !matches!(guard.capture, CaptureState::Streaming(_)) {
             return Err(guard.status.clone());
         }
         let frames = guard.take_frames();
@@ -796,10 +796,10 @@ pub fn run_smoke_test() -> Result<(), String> {
         loop {
             {
                 let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_available {
+                if matches!(guard.capture, CaptureState::Streaming(_)) {
                     break;
                 }
-                if !guard.status.contains("ожидание") {
+                if !guard.waiting_for_data() {
                     return Err(guard.status.clone());
                 }
             }

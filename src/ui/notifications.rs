@@ -1,5 +1,5 @@
 //! Only committed conditions reach the collector. A draft may span several frames.
-use super::{ACCENT, RAM, link_row, section, setting, toggle};
+use super::{ACCENT, AMBER, link_row, section, setting, toggle};
 use crate::alerts::{AlertConfig, AlertMetric, AlertRule, MAX_RULES};
 use eframe::egui::{self, Align, Layout, Ui};
 
@@ -81,7 +81,7 @@ impl Editor {
         }
         section(ui, "О чём сообщать", |ui| {
             if !config.rules.iter().any(|r| r.enabled) {
-                ui.colored_label(RAM, "Добавьте или включите хотя бы одно уведомление.");
+                ui.colored_label(AMBER, "Добавьте или включите хотя бы одно уведомление.");
             }
             for (i, r) in config.rules.iter().enumerate() {
                 if i > 0 {
@@ -213,7 +213,7 @@ fn edit(ui: &mut Ui, draft: &mut Draft) -> Action {
             if draft.index.is_some() {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if ui
-                        .button(egui::RichText::new("Удалить уведомление").color(RAM))
+                        .button(egui::RichText::new("Удалить уведомление").color(AMBER))
                         .clicked()
                     {
                         action = Action::Delete;

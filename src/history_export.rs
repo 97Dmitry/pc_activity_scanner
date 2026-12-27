@@ -363,7 +363,7 @@ mod tests {
             from: 0,
             to: 30,
             application_ids: vec![7],
-            cpu_leaders: false,
+            leaders_by: None,
         };
         let view = HistoryView {
             request_id: 1,
@@ -398,7 +398,8 @@ mod tests {
                     .into(),
                 }],
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         };
         let mut bytes = Vec::new();
@@ -435,7 +436,8 @@ mod tests {
                     ..Default::default()
                 }],
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         };
         let mut bytes = Vec::new();
@@ -459,7 +461,7 @@ mod tests {
             from: 100,
             to: 200,
             application_ids: vec![3],
-            cpu_leaders: false,
+            leaders_by: None,
         };
         let view = HistoryView {
             request_id: 7,
@@ -477,7 +479,8 @@ mod tests {
                     ..Default::default()
                 }],
                 ..Default::default()
-            },
+            }
+            .into(),
             ..Default::default()
         };
         let mut summary = Vec::new();
@@ -515,7 +518,7 @@ mod tests {
                 integral: 100.,
             },
         );
-        view.data.systems.push(point);
+        std::sync::Arc::make_mut(&mut view.data).systems.push(point);
         let path = export_to(dir.path(), &HistoryQuery::default(), &view, 42).unwrap();
         let bytes = std::fs::read(path.join("supplementary-series.csv")).unwrap();
         let mut reader = csv::ReaderBuilder::new()

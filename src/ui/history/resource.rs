@@ -1,19 +1,6 @@
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Metric {
-    #[default]
-    Cpu,
-    Ram,
-    Traffic,
-    Download,
-    Upload,
-    Gpu,
-    Read,
-    Write,
-    RamPercent(u64),
-}
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Ranking {
     #[default]
     Contribution,
@@ -84,7 +71,7 @@ impl Metric {
             }
         }
     }
-    pub fn ranks(self) -> &'static [Ranking] {
+    pub(super) fn ranks(self) -> &'static [Ranking] {
         use Ranking::*;
         match self {
             Self::Cpu | Self::Ram | Self::RamPercent(_) => &[Contribution, Mean, Peak],
@@ -93,11 +80,14 @@ impl Metric {
             _ => &[Contribution, Mean, Volume],
         }
     }
-    pub fn io(self) -> MetricKind {
-        if self == Self::Read {
-            MetricKind::IoRead
-        } else {
-            MetricKind::IoWrite
+    pub fn color(self) -> egui::Color32 {
+        use crate::ui::COLORS;
+        match self {
+            Self::Cpu => COLORS[0],
+            Self::Gpu => COLORS[1],
+            Self::Ram | Self::RamPercent(_) => COLORS[2],
+            Self::Traffic | Self::Download | Self::Upload => COLORS[3],
+            Self::Read | Self::Write => egui::Color32::from_rgb(252, 139, 160),
         }
     }
     pub fn peak(self, p: &HistoryPoint) -> Option<f64> {
@@ -112,31 +102,14 @@ impl Metric {
             _ => None,
         }
     }
-    fn weight(self, a: &ApplicationSummary) -> Option<f64> {
-        match self {
-            Self::Cpu => a.cpu_seconds,
-            Self::Ram | Self::RamPercent(_) => Some(a.ram_avg? * a.ram_observed_secs),
-            Self::Traffic => Some(a.uploaded_bytes? + a.downloaded_bytes?),
-            Self::Download => a.downloaded_bytes,
-            Self::Upload => a.uploaded_bytes,
-            Self::Gpu => None,
-            Self::Read | Self::Write => Some(a.metrics.get(&self.io())?.integral),
-        }
-    }
     pub fn total(self, data: &HistoryData) -> f64 {
         data.applications
             .iter()
             .filter_map(|a| self.weight(a))
             .sum()
     }
-    pub fn score(self, a: &ApplicationSummary, rank: Ranking, total: f64) -> Option<f64> {
-        let seconds = match self {
-            Self::Cpu => a.cpu_observed_secs,
-            Self::Ram | Self::RamPercent(_) => a.ram_observed_secs,
-            Self::Gpu => a.gpu_observed_secs,
-            Self::Read | Self::Write => a.metrics.get(&self.io())?.observed_secs,
-            _ => a.network_observed_secs,
-        };
+    pub(super) fn score(self, a: &ApplicationSummary, rank: Ranking, total: f64) -> Option<f64> {
+        let seconds = self.measured(a);
         if seconds <= 0. {
             return None;
         }

@@ -116,6 +116,20 @@ impl HistoryUi {
                 if options.peaks == 2 {
                     ui.weak("Пунктир — пик");
                 }
+                let points = if system { data.systems.as_slice() } else { &[] };
+                let visible = data
+                    .series
+                    .iter()
+                    .filter(|s| !system && !self.hidden.contains(&s.application.id))
+                    .flat_map(|s| &s.points);
+                peak_button(
+                    ui,
+                    &self.query,
+                    m,
+                    points.iter().chain(visible),
+                    &mut self.pending_zoom,
+                    &mut self.feedback,
+                );
             }
             if apps.len() > 1
                 && ui
@@ -190,8 +204,12 @@ impl HistoryUi {
             }
             let mut visible = Vec::new();
             for (i, &(id, name, points)) in sources.iter().enumerate() {
-                let color =
-                    opts.colors[i].map_or(APP_COLORS[i], |[r, g, b]| Color32::from_rgb(r, g, b));
+                let default = if sources.len() == 1 {
+                    metric.color()
+                } else {
+                    APP_COLORS[i]
+                };
+                let color = opts.colors[i].map_or(default, |[r, g, b]| Color32::from_rgb(r, g, b));
                 let line = ChartLine {
                     metric,
                     name,
@@ -216,18 +234,18 @@ impl HistoryUi {
                         metric: Metric::RamPercent(data.ram_total_bytes),
                         name: "Память",
                         points: &data.systems,
-                        color: APP_COLORS[2],
+                        color: Metric::Ram.color(),
                     });
-                    ui.colored_label(APP_COLORS[2], "Память, %");
+                    ui.colored_label(Metric::Ram.color(), "Память, %");
                 }
                 if config.peaks == 0 && data.systems.iter().any(|p| p.gpu_avg.is_some()) {
                     visible.push(ChartLine {
                         metric: Metric::Gpu,
                         name: "GPU",
                         points: &data.systems,
-                        color: APP_COLORS[1],
+                        color: Metric::Gpu.color(),
                     });
-                    ui.colored_label(APP_COLORS[1], "GPU, %");
+                    ui.colored_label(Metric::Gpu.color(), "GPU, %");
                 }
             }
             if opts.split && apps.len() > 1 {
@@ -474,7 +492,12 @@ impl HistoryUi {
                             for (i, line) in main.iter().enumerate() {
                                 ui.horizontal(|ui| {
                                     let mut rgb = draft.colors[i].unwrap_or_else(|| {
-                                        APP_COLORS[i].to_array()[..3].try_into().unwrap()
+                                        let default = if main.len() == 1 {
+                                            m.color()
+                                        } else {
+                                            APP_COLORS[i]
+                                        };
+                                        default.to_array()[..3].try_into().unwrap()
                                     });
                                     if ui.color_edit_button_srgb(&mut rgb).changed() {
                                         draft.colors[i] = Some(rgb);

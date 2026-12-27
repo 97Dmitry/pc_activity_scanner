@@ -86,7 +86,11 @@ impl ActivityApp {
     }
 
     fn general_settings(&mut self, ui: &mut Ui) {
-        ui.weak("Изменения сохраняются автоматически.");
+        ui.weak(if self.settings_recovery.is_some() {
+            "До восстановления настроек изменения действуют только в этом сеансе."
+        } else {
+            "Изменения сохраняются автоматически."
+        });
         ui::section(ui, "Окно", |ui| {
             let tray = self.tray.is_some();
             if ui
@@ -153,30 +157,69 @@ impl ActivityApp {
 
     fn storage_settings(&mut self, ui: &mut Ui) {
         let history = self.history_service.view();
+        if self.settings_recovery.is_some() {
+            ui::section(ui, "Восстановление настроек", |ui| {
+                ui.label(
+                    "Настройки недоступны. Запись и автоматическое удаление истории остановлены.",
+                );
+                if let Some(path) = Settings::file_path() {
+                    ui.label(format!(
+                        "Восстановите файл и перезапустите программу: {}",
+                        path.display()
+                    ));
+                }
+                ui.label("Можно сохранить текущие настройки заново. Прежний файл будет скопирован. Запись останется выключенной, история старше 7 дней будет удалена.");
+                if ui
+                    .add_enabled(
+                        !self.settings_writer.busy(),
+                        egui::Button::new("Сохранить настройки и применить срок 7 дней"),
+                    )
+                    .clicked()
+                {
+                    self.settings_writer
+                        .submit(&self.settings, SaveKind::Recover);
+                }
+            });
+            return;
+        }
+        let mut config = match self.history_change {
+            Some(HistoryChange::Configure(config)) => config,
+            _ => HistoryConfig {
+                enabled: self.settings.history_enabled,
+                retention_days: self.settings.history_retention_days,
+                protected: false,
+            },
+        };
+        if self.history_change.is_some() {
+            ui.weak("Применение изменений…");
+        }
+        let editable =
+            history.status.ready && !history.status.protected && self.history_change.is_none();
         ui::section(ui, "Запись", |ui| {
-            let changed = ui::toggle(
-                ui,
-                &mut self.settings.history_enabled,
-                "Сохранять историю на этом компьютере",
-                "После отключения прошлые измерения останутся доступны.",
-            )
-            .changed();
-            ui.separator();
-            let mut days = u64::from(self.settings.history_retention_days);
-            if ui::setting(
-                ui,
-                "Срок хранения",
-                "Старые записи удаляются автоматически.",
-                245.,
-                |ui| options(ui, &mut days, [(1, "1 день"), (3, "3 дня"), (7, "7 дней")]),
-            ) || changed
-            {
-                self.settings.history_retention_days = days as _;
-                self.save_settings();
-                self.history_ui.invalidate();
-            }
-            if history.status.error.is_some() {
-                ui.colored_label(ui::RAM, "Ошибка записи истории");
+            ui.add_enabled_ui(editable, |ui| {
+                let changed = ui::toggle(
+                    ui,
+                    &mut config.enabled,
+                    "Сохранять историю на этом компьютере",
+                    "После отключения прошлые измерения останутся доступны.",
+                )
+                .changed();
+                ui.separator();
+                let mut days = u64::from(config.retention_days);
+                if ui::setting(
+                    ui,
+                    "Срок хранения",
+                    "Старые записи удаляются автоматически.",
+                    245.,
+                    |ui| options(ui, &mut days, [(1, "1 день"), (3, "3 дня"), (7, "7 дней")]),
+                ) || changed
+                {
+                    config.retention_days = days as _;
+                    self.apply_history(config);
+                }
+            });
+            if history.status.warning() {
+                ui.colored_label(ui::AMBER, "Ошибка записи истории");
                 if ui.button("Диагностика").clicked() {
                     self.diagnostics_open = true;
                 }
@@ -196,17 +239,23 @@ impl ActivityApp {
                     });
                 },
             );
+            if let Some(path) = &history.status.database_path {
+                ui.weak(path.display().to_string());
+            }
             ui.separator();
+            if !editable {
+                ui.disable();
+            }
             if self.confirm_clear_history {
-                ui.colored_label(ui::RAM, "Удалить всю историю? Восстановить её нельзя.");
+                ui.colored_label(ui::AMBER, "Удалить всю историю? Восстановить её нельзя.");
                 ui.horizontal(|ui| {
                     if ui.button("Удалить").clicked() {
-                        self.feedback = if self.history_service.clear() {
-                            self.history_ui.cleared();
-                            "Запрошено удаление истории".into()
+                        if self.history_service.clear() {
+                            self.history_change =
+                                Some(HistoryChange::Clear(history.status.clear_result));
                         } else {
-                            "Не удалось удалить историю. Повторите попытку.".into()
-                        };
+                            self.feedback = "Не удалось удалить историю. Повторите попытку.".into();
+                        }
                         self.confirm_clear_history = false;
                     }
                     if ui.button("Отмена").clicked() {
@@ -219,7 +268,7 @@ impl ActivityApp {
                 "Все сохранённые измерения будут удалены.",
                 140.,
                 |ui| {
-                    ui.button(RichText::new("Удалить…").color(ui::RAM))
+                    ui.button(RichText::new("Удалить…").color(ui::AMBER))
                         .clicked()
                 },
             ) {

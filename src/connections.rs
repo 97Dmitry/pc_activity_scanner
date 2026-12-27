@@ -58,8 +58,8 @@ pub struct Connections {
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
 }
-impl Default for Connections {
-    fn default() -> Self {
+impl Connections {
+    pub fn start(on_update: impl Fn() + Send + 'static) -> Self {
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let worker_state = Arc::clone(&state);
@@ -80,18 +80,20 @@ impl Default for Connections {
                 {
                     last = Some((generation, Instant::now()));
                     let view = query(identity);
-                    worker_state
+                    let published = worker_state
                         .lock()
                         .unwrap_or_else(|error| error.into_inner())
                         .publish(generation, view);
+                    if published {
+                        on_update();
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
         });
         Self { state, stop }
     }
-}
-impl Connections {
+
     pub fn select(&self, identity: Option<ProcessIdentity>) {
         self.state
             .lock()
@@ -735,7 +737,7 @@ mod tests {
             view.status,
             ipv6.is_some()
         );
-        let service = Connections::default();
+        let service = Connections::start(|| {});
         service.select(Some(identity));
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {

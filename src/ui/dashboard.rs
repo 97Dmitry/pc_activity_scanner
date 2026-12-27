@@ -1,10 +1,16 @@
-use super::{ACCENT, COLORS, LINE, MUTED, PANEL, TEXT, card, format_optional_bytes, format_pct};
+use super::{ACCENT, LINE, MUTED, PANEL, TEXT, card, format_optional_bytes, format_pct};
 use crate::{
-    model::{Snapshot, format_bytes, format_rate},
+    history::types::Metric,
+    model::{
+        ProcessIdentity, Snapshot, format_bytes, format_rate,
+        minute::{LiveMetric, Minute, Sample},
+    },
     thermal::ThermalGroup,
 };
 use eframe::egui::*;
-use std::{collections::VecDeque, time::Instant};
+use std::time::Instant;
+
+mod plot;
 
 pub struct Rail {
     icons: Vec<TextureHandle>,
@@ -101,99 +107,16 @@ pub(super) fn text(ui: &Ui, at: Pos2, label: &str, size: f32, color: Color32) {
     );
 }
 
-pub(super) fn gpu(s: &Snapshot, now: Instant) -> Option<f64> {
-    s.thermal.gpu_load(now)
-}
-
-pub struct Sample {
-    at: Instant,
-    values: [Option<f32>; 4],
-    interval: f64,
-}
-impl Sample {
-    pub fn new(at: Instant, s: &Snapshot) -> Self {
-        Self {
-            at,
-            interval: s.sample_seconds,
-            values: [
-                Some(s.cpu_pct),
-                gpu(s, at).map(|v| v as f32),
-                (s.ram_total > 0).then(|| 100. * s.ram_used as f32 / s.ram_total as f32),
-                (s.interface_count > 0).then_some(s.down_bps as f32),
-            ],
+impl From<LiveMetric> for Metric {
+    fn from(value: LiveMetric) -> Self {
+        match value {
+            LiveMetric::Cpu => Self::Cpu,
+            LiveMetric::Ram => Self::Ram,
+            LiveMetric::Gpu => Self::Gpu,
+            LiveMetric::Download => Self::Download,
+            LiveMetric::Upload => Self::Upload,
         }
     }
-    fn connects(&self, previous: &Self) -> bool {
-        self.interval > 0.
-            && self.at.duration_since(previous.at).as_secs_f64() <= self.interval + 0.5
-    }
-}
-
-fn network_max(h: &VecDeque<Sample>) -> f32 {
-    h.back().map_or(1., |last| {
-        h.iter()
-            .filter(|x| last.at.duration_since(x.at).as_secs_f32() <= 60.)
-            .filter_map(|x| x.values[3])
-            .fold(1., f32::max)
-    })
-}
-fn trace(ui: &Ui, r: Rect, h: &VecDeque<Sample>, index: usize, mini: bool) {
-    let Some(last) = h.back() else { return };
-    let age = |x: &Sample| last.at.duration_since(x.at).as_secs_f32();
-    let (lo, hi) = if mini {
-        h.iter()
-            .filter(|x| age(x) <= 60.)
-            .filter_map(|x| x.values[index])
-            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), v| {
-                (lo.min(v), hi.max(v))
-            })
-    } else {
-        (0., if index == 3 { network_max(h) } else { 100. })
-    };
-    let mut previous = None;
-    let p = ui.painter_at(r.expand(2.));
-    for sample in h.iter().filter(|x| age(x) <= 60.) {
-        let Some(v) = sample.values[index] else {
-            previous = None;
-            continue;
-        };
-        let fraction = if hi > lo {
-            ((v - lo) / (hi - lo)).clamp(0., 1.)
-        } else {
-            0.5
-        };
-        let pt = pos2(
-            r.right() - age(sample) * r.width() / 60.,
-            r.bottom() - fraction * r.height(),
-        );
-        if let Some((prev, from)) = previous
-            && sample.connects(prev)
-        {
-            p.line_segment(
-                [from, pt],
-                Stroke::new(if mini { 1.6 } else { 2.3 }, COLORS[index]),
-            );
-        } else {
-            p.circle_filled(pt, 1.6, COLORS[index]);
-        }
-        previous = Some((sample, pt));
-    }
-}
-
-#[test]
-fn minute_chart_breaks_after_pause_and_missed_snapshots() {
-    use std::time::Duration;
-    let start = Instant::now();
-    let first = Sample::new(start, &Snapshot::default());
-    let mut s = Snapshot::default();
-    let next = start + Duration::from_secs(5);
-    assert!(!Sample::new(next, &s).connects(&first));
-    s.sample_seconds = 1.;
-    assert!(!Sample::new(next, &s).connects(&first));
-    s.sample_seconds = 5.;
-    let sample = Sample::new(next, &s);
-    assert!(sample.connects(&first));
-    assert_eq!(sample.values[1], None);
 }
 
 #[test]
@@ -238,230 +161,395 @@ fn compact_rail_last_item_receives_pointer_click_at_minimum_height() {
     assert_eq!(selected, Some(5));
 }
 
-pub enum Jump {
-    History(usize),
-    Processes,
-}
-pub fn overview(ui: &mut Ui, s: &Snapshot, h: &VecDeque<Sample>) -> Option<Jump> {
-    let id = ui.make_persistent_id("live-resource");
-    let mut selected = ui.data(|d| d.get_temp::<usize>(id).unwrap_or(0));
-    let mut jump = None;
+#[test]
+fn minute_and_all_four_leaders_fit_above_the_status_bar() {
+    let ctx = Context::default();
+    super::configure(&ctx);
     let now = Instant::now();
-    let ready = s.updated_at.is_some();
-    let temp = s.thermal.hottest(ThermalGroup::Gpu, now);
-    let cards = [
-        (
-            "Процессор",
-            format_pct(ready.then_some(s.cpu_pct)),
-            format!("{} потоков", s.logical_cpu_count),
-        ),
-        (
-            "Видеокарта",
-            format_pct(gpu(s, now).map(|v| v as f32)),
-            temp.map_or_else(|| "—".into(), |t| format!("{t:.0} °C")),
-        ),
-        (
-            "Память",
-            format_optional_bytes((s.ram_total > 0).then_some(s.ram_used)),
-            format!("из {}", format_bytes(s.ram_total)),
-        ),
-        (
-            "Сеть",
-            format_rate((ready && s.interface_count > 0).then_some(s.down_bps)),
-            "Получение".into(),
-        ),
-    ];
-    ui.spacing_mut().item_spacing = vec2(14., 14.);
-    ui.columns(4, |cols| {
-        for (column, i) in [0, 2, 1, 3].into_iter().enumerate() {
-            let (title, value, note) = &cards[i];
-            let ui = &mut cols[column];
-            let w = ui.available_width();
-            let (r, response) =
-                ui.allocate_exact_size(vec2(w, if w < 235. { 115. } else { 134. }), Sense::click());
-            if response.clicked() {
-                selected = i;
-                ui.data_mut(|d| d.insert_temp(id, i));
-            }
-            ui.painter().rect_filled(r, 14, PANEL);
-            if selected == i || response.hovered() {
-                ui.painter().hline(
-                    (r.left() + 16.)..=(r.right() - 16.),
-                    r.bottom() - 2.,
-                    (3., COLORS[i]),
-                );
-            }
-            let a = r.min + vec2(17., 28.);
-            ui.painter().circle_filled(a + vec2(4., 0.), 4., COLORS[i]);
-            text(ui, a + vec2(18., 0.), title, 16., MUTED);
-            text(
-                ui,
-                a + vec2(0., 37.),
-                value,
-                if w < 235. { 21. } else { 27. },
-                COLORS[i],
-            );
-            text(ui, r.left_bottom() + vec2(17., -32.), note, 14., MUTED);
-            let chart = Rect::from_min_max(
-                r.left_bottom() + vec2(w.max(204.) * 0.50, -52.),
-                r.right_bottom() - vec2(16., 14.),
-            );
-            trace(ui, chart, h, i, true);
-            if i == 3 {
-                response.on_hover_text(format!(
-                    "Отправка: {} · Интерфейсов: {}",
-                    format_rate(ready.then_some(s.up_bps)),
-                    s.interface_count
-                ));
-            } else if i == 1 {
-                response.on_hover_text(format!(
-                    "Максимальная доступная загрузка GPU · {}",
-                    s.gpu_status
-                ));
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.heading(format!(
-            "{} за минуту",
-            ["Процессор", "Видеокарта", "Память", "Приём"][selected]
-        ));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("История").clicked() {
-                jump = Some(Jump::History([0, 5, 1, 3][selected]));
-            }
-            if ui.button("Процессы").clicked() {
-                jump = Some(Jump::Processes);
-            }
-        });
-    });
-    card().show(ui, |ui| {
-        let (r, _) = ui.allocate_exact_size(
-            vec2(
-                ui.available_width(),
-                if ui.available_width() < 960. {
-                    142.
-                } else {
-                    200.
-                },
-            ),
-            Sense::hover(),
-        );
-        let plot = Rect::from_min_max(
-            r.min + vec2(if selected == 3 { 105. } else { 58. }, 10.),
-            r.max - vec2(4., 32.),
-        );
-        for i in 0..=4 {
-            let y = plot.bottom() - plot.height() * i as f32 / 4.;
-            ui.painter().hline(plot.x_range(), y, (1., LINE));
-            let label = if selected == 3 {
-                format_rate(Some(network_max(h) as f64 * i as f64 / 4.))
-            } else {
-                format!("{} %", i * 25)
-            };
-            text(ui, pos2(r.left(), y), &label, 13., MUTED);
-        }
-        for i in 0..=6 {
-            let t = if i == 6 {
-                "Сейчас".into()
-            } else {
-                format!("−{} с", 60 - i * 10)
-            };
-            text(
-                ui,
-                pos2(
-                    plot.left() + (plot.width() - 44.) * i as f32 / 6.,
-                    r.bottom() - 6.,
-                ),
-                &t,
-                13.,
-                MUTED,
-            );
-        }
-        trace(ui, plot, h, selected, false);
-    });
-    card().show(ui, |ui| {
-        ui.heading("Лидеры по нагрузке");
-        let score = |r: &crate::model::ProcessRow| match selected {
-            1 => r.gpu_pct.map(f64::from),
-            2 => r.ram_bytes.map(|v| v as f64),
-            3 => r.down_bps,
-            _ => r.cpu_pct.map(f64::from),
+    let s = Snapshot {
+        updated_at: Some(now),
+        process_rows: (1..=4)
+            .map(|pid| crate::model::ProcessRow {
+                pid,
+                name: format!("process-{pid}"),
+                lifetime: Some(1),
+                cpu_pct: Some(2.),
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut minute = Minute::default();
+    minute.push(Sample::new(now, &s));
+    assert_eq!(minute.latest().unwrap().leaders(LiveMetric::Cpu).len(), 4);
+    for (screen, body) in [
+        (vec2(960., 600.), vec2(832., 474.)),
+        (vec2(1440., 900.), vec2(1162., 774.)),
+    ] {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen)),
+            ..Default::default()
         };
-        let mut top = [None; 4];
-        for row in &s.process_rows {
-            let Some(value) = score(row) else { continue };
-            if let Some(i) = top
-                .iter()
-                .position(|old: &Option<&crate::model::ProcessRow>| {
-                    old.is_none_or(|x| score(x) < Some(value))
-                })
-            {
-                top[i..].rotate_right(1);
-                top[i] = Some(row);
-            }
-        }
-        ui.spacing_mut().item_spacing.y = 0.;
-        let mut line = |labels: [&str; 6], index: Option<usize>| {
-            let (r, _) = ui.allocate_exact_size(
-                vec2(
-                    ui.available_width(),
-                    if index.is_some() { 49. } else { 40. },
-                ),
-                Sense::hover(),
+        let mut output = ctx.run_ui(input, |ui| {
+            ui.set_width(body.x);
+            let mut overview = Overview {
+                focused: Some(now),
+                ..Default::default()
+            };
+            overview.show(ui, &s, &minute, false, true);
+            assert!(
+                ui.min_rect().height() <= body.y,
+                "{screen:?}: {:?}",
+                ui.min_rect()
             );
-            let positions = [0., 0.30, 0.44, 0.59, 0.73, 0.86, 1.];
-            if let Some(i) = index {
-                ui.painter()
-                    .circle_filled(r.left_center() + vec2(5., 0.), 4., COLORS[i]);
-            }
-            for (j, label) in labels.iter().enumerate() {
-                let color = if j == [1, 3, 2, 5][selected] {
-                    COLORS[selected]
-                } else if index.is_some() {
-                    TEXT
+        });
+        output.textures_delta.clear();
+    }
+}
+
+pub enum Jump {
+    History(Metric, Option<i64>),
+    Processes(LiveMetric, Option<ProcessIdentity>),
+    TrafficSettings,
+}
+
+#[derive(Default)]
+pub struct Overview {
+    selected: LiveMetric,
+    upload: bool,
+    focused: Option<Instant>,
+}
+
+// The overview is inside a vertical ScrollArea; its available height is
+// unbounded. Size the primary content against the actual window instead.
+fn short_window(ui: &Ui) -> bool {
+    ui.ctx().content_rect().height() < 840.
+}
+
+impl Overview {
+    fn cards(&mut self, ui: &mut Ui, s: &Snapshot, h: &Minute) {
+        let short = short_window(ui);
+        let now = Instant::now();
+        let ready = s.updated_at.is_some();
+        let temp = s.thermal.hottest(ThermalGroup::Gpu, now);
+        let cards = [
+            (
+                LiveMetric::Cpu,
+                "Процессор",
+                format_pct(ready.then_some(s.cpu_pct)),
+                format!("{} потоков", s.logical_cpu_count),
+            ),
+            (
+                LiveMetric::Ram,
+                "Память",
+                format_optional_bytes((s.ram_total > 0).then_some(s.ram_used)),
+                format!("из {}", format_bytes(s.ram_total)),
+            ),
+            (
+                LiveMetric::Gpu,
+                "Видеокарта",
+                format_pct(s.thermal.gpu_load(now).map(|v| v as f32)),
+                temp.map_or_else(|| "—".into(), |t| format!("{t:.0} °C")),
+            ),
+            (
+                if self.upload {
+                    LiveMetric::Upload
                 } else {
-                    MUTED
+                    LiveMetric::Download
+                },
+                "Сеть",
+                format_rate((ready && s.interface_count > 0).then_some(if self.upload {
+                    s.up_bps
+                } else {
+                    s.down_bps
+                })),
+                if self.upload {
+                    "Отдача"
+                } else {
+                    "Приём"
+                }
+                .into(),
+            ),
+        ];
+        ui.columns(4, |cols| {
+            for (ui, (metric, title, value, note)) in cols.iter_mut().zip(cards) {
+                let color = Metric::from(metric).color();
+                let w = ui.available_width();
+                let height = if short {
+                    82.
+                } else if w < 235. {
+                    115.
+                } else {
+                    134.
                 };
-                let x = r.left()
-                    + r.width() * positions[j]
-                    + if j == 0 && index.is_some() { 22. } else { 0. };
-                let cell = Rect::from_min_max(
-                    pos2(x, r.top()),
-                    pos2(r.left() + r.width() * positions[j + 1] - 4., r.bottom()),
-                );
-                ui.painter_at(cell).text(
-                    cell.left_center(),
-                    Align2::LEFT_CENTER,
-                    label,
-                    FontId::proportional(if index.is_some() { 15. } else { 14. }),
+                let (r, response) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+                response.widget_info(|| {
+                    WidgetInfo::selected(Role::Tab, true, self.selected == metric, title)
+                });
+                if response.clicked() {
+                    self.selected = metric;
+                    self.focused = None;
+                }
+                ui.painter().rect_filled(r, 14, PANEL);
+                if self.selected == metric || response.hovered() || response.has_focus() {
+                    ui.painter().hline(
+                        (r.left() + 16.)..=(r.right() - 16.),
+                        r.bottom() - 2.,
+                        (3., color),
+                    );
+                }
+                let compact = short || w < 235.;
+                let a = r.min
+                    + vec2(
+                        17.,
+                        if short {
+                            16.
+                        } else if compact {
+                            22.
+                        } else {
+                            28.
+                        },
+                    );
+                ui.painter().circle_filled(a + vec2(4., 0.), 4., color);
+                text(ui, a + vec2(18., 0.), title, 16., MUTED);
+                text(
+                    ui,
+                    a + vec2(
+                        0.,
+                        if short {
+                            24.
+                        } else if compact {
+                            29.
+                        } else {
+                            37.
+                        },
+                    ),
+                    &value,
+                    if compact { 21. } else { 27. },
                     color,
                 );
-                ui.interact(cell, ui.scope_id().with((index, j)), Sense::hover())
-                    .on_hover_text(*label);
+                text(
+                    ui,
+                    r.left_bottom() + vec2(17., if short { -18. } else { -32. }),
+                    &note,
+                    14.,
+                    MUTED,
+                );
+                let chart = Rect::from_min_max(
+                    r.left_bottom()
+                        + vec2(
+                            w.max(204.) * 0.50,
+                            if short {
+                                -29.
+                            } else if compact {
+                                -46.
+                            } else {
+                                -52.
+                            },
+                        ),
+                    r.right_bottom() - vec2(16., if short { 9. } else { 14. }),
+                );
+                plot::trace(ui, chart, h, metric, None);
+                if metric.network() {
+                    response.on_hover_text(format!(
+                        "Приём: {} · Отдача: {} · Интерфейсов: {}",
+                        format_rate((ready && s.interface_count > 0).then_some(s.down_bps)),
+                        format_rate((ready && s.interface_count > 0).then_some(s.up_bps)),
+                        s.interface_count
+                    ));
+                } else if metric == LiveMetric::Gpu {
+                    response.on_hover_text(format!(
+                        "Максимальная доступная загрузка GPU · {}",
+                        s.gpu_status
+                    ));
+                }
             }
-            ui.painter().hline(r.x_range(), r.bottom(), (1., LINE));
-        };
-        line(
-            ["Приложение", "CPU", "Память", "GPU", "PID", "Получение"],
-            None,
-        );
-        for (i, row) in top.into_iter().flatten().enumerate() {
+        });
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        s: &Snapshot,
+        h: &Minute,
+        traffic_enabled: bool,
+        current: bool,
+    ) -> Option<Jump> {
+        let short = short_window(ui);
+        ui.spacing_mut().item_spacing = vec2(14., if short { 8. } else { 12. });
+        let panel = card().inner_margin(Margin::symmetric(22, if short { 8 } else { 16 }));
+        self.cards(ui, s, h);
+        let mut jump = None;
+        ui.horizontal(|ui| {
+            ui.heading(match self.selected {
+                LiveMetric::Cpu => "Процессор за минуту",
+                LiveMetric::Ram => "Память за минуту",
+                LiveMetric::Gpu => "Видеокарта за минуту",
+                _ => "Сеть за минуту",
+            });
+            if self.selected.network() {
+                for m in [LiveMetric::Download, LiveMetric::Upload] {
+                    if ui
+                        .selectable_label(self.selected == m, Metric::from(m).label())
+                        .clicked()
+                    {
+                        self.selected = m;
+                        self.upload = m == LiveMetric::Upload;
+                    }
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("История").clicked() {
+                    let at = h
+                        .points()
+                        .find(|p| Some(p.at) == self.focused)
+                        .map(|p| p.sampled_at);
+                    jump = Some(Jump::History(self.selected.into(), at));
+                }
+                if ui.button("Процессы").clicked() {
+                    jump = Some(Jump::Processes(self.selected, None));
+                }
+            });
+        });
+        let focus = panel
+            .show(ui, |ui| {
+                plot::show(ui, h, self.selected, &mut self.focused, &mut jump)
+            })
+            .inner;
+        panel.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let Some(point) = focus else {
+                ui.heading("Нет измерений в этой точке");
+                return;
+            };
+            ui.horizontal(|ui| {
+                if self.focused.is_some() || !current {
+                    ui.heading(format!(
+                        "Лидеры в {}",
+                        super::history::time(point.sampled_at, "%H:%M:%S")
+                    ));
+                    if self.focused.is_some()
+                        && ui
+                            .small_button(if current {
+                                "К текущим"
+                            } else {
+                                "К последнему"
+                            })
+                            .clicked()
+                    {
+                        self.focused = None;
+                    }
+                } else {
+                    ui.heading("Лидеры сейчас");
+                }
+                ui.colored_label(
+                    Metric::from(self.selected).color(),
+                    Metric::from(self.selected).label(),
+                );
+            });
+            let top = point.leaders(self.selected);
+            let tx = self.upload;
+            if top.is_empty() {
+                if self.selected.network() {
+                    ui.label(if traffic_enabled {
+                        "Для этого измерения нет данных о трафике отдельных процессов."
+                    } else {
+                        "Трафик по процессам выключен. График показывает общий трафик компьютера."
+                    });
+                    if ui.button("Настройки трафика").clicked() {
+                        jump = Some(Jump::TrafficSettings);
+                    }
+                } else if self.selected == LiveMetric::Gpu {
+                    ui.label("Нет данных GPU по отдельным процессам.");
+                    ui.weak(&s.gpu_status);
+                } else {
+                    ui.weak("Нет измерений этого ресурса по процессам.");
+                }
+                return;
+            }
+            ui.spacing_mut().item_spacing.y = 0.;
+            let highlight = match self.selected {
+                LiveMetric::Cpu => 1,
+                LiveMetric::Ram => 2,
+                LiveMetric::Gpu => 3,
+                _ => 5,
+            };
+            let mut line = |labels: [&str; 6], identity: Option<ProcessIdentity>| {
+                let height = match (short, identity.is_some()) {
+                    (true, true) => 30.,
+                    (true, false) => 23.,
+                    (false, true) => 43.,
+                    (false, false) => 35.,
+                };
+                let (r, response) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), height),
+                    if identity.is_some() {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                let positions = [0., 0.30, 0.42, 0.58, 0.70, 0.81, 1.];
+                if let Some(id) = identity {
+                    if response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(r, 6, LINE);
+                    }
+                    let response = response
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(format!("{} · PID {}\nОткрыть процесс", labels[0], id.pid));
+                    if response.clicked() {
+                        jump = Some(Jump::Processes(self.selected, Some(id)));
+                    }
+                }
+                for (j, label) in labels.iter().enumerate() {
+                    let color = if j == highlight {
+                        Metric::from(self.selected).color()
+                    } else if identity.is_some() {
+                        TEXT
+                    } else {
+                        MUTED
+                    };
+                    let x = r.left() + r.width() * positions[j];
+                    let cell = Rect::from_min_max(
+                        pos2(x, r.top()),
+                        pos2(r.left() + r.width() * positions[j + 1] - 4., r.bottom()),
+                    );
+                    super::cell(
+                        ui,
+                        cell,
+                        label,
+                        j != 0,
+                        if identity.is_some() { 15. } else { 14. },
+                        color,
+                    );
+                }
+                ui.painter().hline(r.x_range(), r.bottom(), (1., LINE));
+            };
             line(
                 [
-                    &row.name,
-                    &format_pct(row.cpu_pct),
-                    &format_optional_bytes(row.ram_bytes),
-                    &format_pct(row.gpu_pct),
-                    &row.pid.to_string(),
-                    &format_rate(row.down_bps),
+                    "Процесс",
+                    "CPU",
+                    "Память",
+                    "GPU",
+                    "PID",
+                    if tx { "Отдача" } else { "Приём" },
                 ],
-                Some(i),
+                None,
             );
-        }
-        if top[0].is_none() {
-            ui.colored_label(MUTED, "Нет измерений этого ресурса по процессам");
-        }
-    });
-    jump
+            for row in top {
+                line(
+                    [
+                        &row.name,
+                        &format_pct(row.cpu_pct),
+                        &format_optional_bytes(row.ram_bytes),
+                        &format_pct(row.gpu_pct),
+                        &row.identity.pid.to_string(),
+                        &format_rate(if tx { row.up_bps } else { row.down_bps }),
+                    ],
+                    Some(row.identity),
+                );
+            }
+        });
+        jump
+    }
 }

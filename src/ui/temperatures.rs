@@ -1,4 +1,4 @@
-use super::{ACCENT, COLORS, LINE, MUTED, PANEL, RAM, TEXT, cell};
+use super::{ACCENT, AMBER, COLORS, LINE, MUTED, PANEL, TEXT, cell};
 use crate::{
     alerts::AlertConfig,
     model::Snapshot,
@@ -94,7 +94,7 @@ pub fn show(ui: &mut Ui, s: &Snapshot, alerts: &AlertConfig) {
                 ui.weak("Ожидание первого измерения…");
             }
             Some(_) if !fresh => {
-                ui.colored_label(RAM, "Показания устарели");
+                ui.colored_label(AMBER, "Показания устарели");
             }
             Some(at) => {
                 ui.weak(format!(
@@ -200,7 +200,7 @@ fn cores(ui: &mut Ui, s: &Snapshot, live: bool, compact: bool) {
                 cell(ui, r, &format!("CPU {i}"), false, size, TEXT);
                 let v = s.logical_cpus[i].filter(|_| valid);
                 let color = if v.is_some_and(|x| x >= 80.) {
-                    RAM
+                    AMBER
                 } else {
                     ACCENT
                 };
@@ -225,7 +225,7 @@ fn cores(ui: &mut Ui, s: &Snapshot, live: bool, compact: bool) {
                     &v.map_or_else(|| "—".into(), |v| format!("{v:.0}%")),
                     true,
                     size,
-                    if color == RAM { RAM } else { TEXT },
+                    if color == AMBER { AMBER } else { TEXT },
                 );
             }
         });
@@ -297,7 +297,7 @@ fn table(
                 && live
                 && !s.devices.is_empty()
                 && rows.iter().any(|r| r.group == Group::Storage)
-                && heading(ui, "Активность накопителей", RAM, h)
+                && heading(ui, "Активность накопителей", AMBER, h)
             {
                 disk_table(ui, s, h);
             }
@@ -420,7 +420,7 @@ fn reading_row(ui: &mut Ui, r: &Reading, color: Color32, warning: bool, h: f32, 
     }
     if let Some(active) = r.throttled {
         if active {
-            ui.colored_label(RAM, "Тепловой троттлинг активен");
+            ui.colored_label(AMBER, "Тепловой троттлинг активен");
         } else {
             ui.weak("Тепловой троттлинг неактивен");
         }

@@ -36,6 +36,11 @@
   use unique test namespaces and must never change host or production tasks.
 - History query failures are distinct from recording/storage warnings. Keep the
   displayed query and snapshot paired during background refresh and CSV export.
+- Publish the minute and latest snapshot together from the collector. Drill down
+  by exact process lifetime in live data and by `application_key` in history.
+  Keep named process column preferences distinct from temporary sort columns.
+- Tray callbacks must wake hidden-window logic. When adding asynchronous work,
+  signal completion or schedule a bounded repaint while pending.
 - `Metric::ALL` in `src/ui/history/resource.rs` defines the persisted order of
   `Settings.charts`. Changing its order or length requires a settings migration
   and matching validation. Keep plot reduction separate from ranking and CSV.

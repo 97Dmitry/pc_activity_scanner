@@ -39,10 +39,12 @@ processes remain unknown. Attribution is still an
 estimate: a process which exits between process samples may be absent, and
 NetHogs does not expose a process-start timestamp.
 
-The collector publishes immutable snapshots through a shared `Arc`. The GUI
+The collector publishes an immutable snapshot and matching minute of live
+observations through one shared `Arc`. Up to 61 samples carry system values and
+four process leaders per metric, including separate RX and TX. The GUI
 clones a snapshot reference and rebuilds its visible rows only when the
 snapshot, search, filters or sort changes. Sorting and filtering never request
-OS data. The table virtualizes rows; its short live chart has at most 120 samples.
+OS data. The table virtualizes rows and pins its header, name and visible PID.
 Persistent analytics are independent of GUI observation and use a separate
 bounded SQLite pipeline; see [HISTORY.md](HISTORY.md).
 
@@ -70,18 +72,32 @@ The worker alone owns the SQLite connection, schema/app ID, retention, clear and
 queries. Defaults retain 24 hours; settings support 1/3/7 days. Local data uses
 owner-private Unix permissions. A 512-MiB main-database limit and bounded queues
 prevent unbounded buffers; status exposes storage errors and dropped samples.
+Failed writes retain one batch for up to three attempts. Check the committed
+high-water mark before retrying additive buckets. Report lost intervals separately
+from queue overflow. Retention deletes base, supplementary and orphan rows in one
+transaction. Changing retention alone preserves the sampling baseline.
 
-UI queries include request IDs and selected ranges/application IDs. Results are
-immutable shared references; the UI matches IDs before showing/exporting data and
-throttles automatic refresh. Old queries cannot overwrite the selected period.
+Missing or invalid policy for existing history blocks recording, expiry and
+clear until recovery. A first run saves its policy before activation. The UI
+persists a requested history change only after worker acknowledgement.
+One settings writer serializes atomic replacements; while busy, the UI retains
+only the newest pending preferences.
+
+UI queries include request IDs, ranges and either application IDs or a metric
+for automatic selection. `Arc<HistoryData>` is shared across status changes.
+The UI matches IDs before showing/exporting data, caches rankings per result
+and starts the next refresh timer after completion. Old queries cannot overwrite
+the selected period.
 Plots show coverage and break at missing/partial buckets rather than drawing
-invented zeros. Up to four selected application series share a comparison axis.
+invented zeros. Compare shows up to four measured leaders or 2–8 manual choices.
 History export runs outside rendering and preserves unknowns and true timestamps.
 
 ## Lifetimes and platform boundaries
 
-The collector owns a stop flag shared with its NVIDIA sampler. A separate GUI
-wake timer allows tray events to be handled while the native window is hidden.
+The collector owns a stop flag shared with its NVIDIA sampler. Tray callbacks
+queue actions and request a repaint even with the window hidden. Collector and
+connection updates and completed exports also wake the GUI. Pending operations
+and status expiry use targeted timers.
 NetHogs shutdown closes the elevated helper's stdin and reaps the process in a
 background worker, leaving UI commands responsive. Old-session callbacks must
 not change a newer session's status or rates.

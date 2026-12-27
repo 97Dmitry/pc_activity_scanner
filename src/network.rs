@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "linux", target_os = "windows", test))]
 const MAX_PENDING_FRAMES: usize = 256;
+pub const MAX_FRAME_AGE: Duration = Duration::from_secs(7);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NetworkRate {
@@ -22,17 +23,23 @@ pub struct NetworkFrame {
     pub exact_bytes: HashMap<u32, (u64, u64)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureState {
+    Unavailable,
+    Waiting,
+    Streaming(Instant),
+}
+
 #[derive(Clone, Debug)]
 pub struct NetworkSample {
     pub epoch: u64,
     #[cfg(any(target_os = "linux", target_os = "windows", test))]
     pub sequence: u64,
-    pub is_available: bool,
+    pub capture: CaptureState,
     pub status: String,
     pub rates: HashMap<u32, NetworkRate>,
     #[cfg(target_os = "windows")]
     pub process_lifetimes: HashMap<u32, u64>,
-    pub last_frame_at: Option<Instant>,
     pending: VecDeque<NetworkFrame>,
     dropped_frames: u64,
 }
@@ -43,12 +50,11 @@ impl Default for NetworkSample {
             epoch: 0,
             #[cfg(any(target_os = "linux", target_os = "windows", test))]
             sequence: 0,
-            is_available: false,
+            capture: CaptureState::Unavailable,
             status: "Учёт трафика по процессам отключён".to_string(),
             rates: HashMap::new(),
             #[cfg(target_os = "windows")]
             process_lifetimes: HashMap::new(),
-            last_frame_at: None,
             pending: VecDeque::new(),
             dropped_frames: 0,
         }
@@ -79,11 +85,14 @@ impl NetworkSample {
         }
     }
 
+    pub fn waiting_for_data(&self) -> bool {
+        self.capture == CaptureState::Waiting
+    }
+
     pub fn take_frames(&mut self) -> VecDeque<NetworkFrame> {
         std::mem::take(&mut self.pending)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows", test))]
     #[cfg(any(target_os = "linux", test))]
     fn publish_frame(&mut self, rates: HashMap<u32, NetworkRate>, captured_at: u64) {
         self.publish_timed_frame(rates, captured_at, 2.0, "NetHogs · получаем данные по PID");
@@ -112,23 +121,19 @@ impl NetworkSample {
             exact_bytes: HashMap::new(),
         });
         self.rates = rates;
-        self.is_available = true;
-        self.last_frame_at = Some(Instant::now());
+        self.capture = CaptureState::Streaming(Instant::now());
         self.status = status.into();
     }
 
     /// Read-only availability for UI consumers; the collector may expire a clone.
     pub fn has_fresh_data(&self, max_age: Duration) -> bool {
-        self.is_available
-            && self
-                .last_frame_at
-                .is_some_and(|last| last.elapsed() <= max_age)
+        matches!(self.capture, CaptureState::Streaming(last) if last.elapsed() <= max_age)
     }
 
     /// Suppress stale per-process rates if the backend stopped publishing.
     pub fn expire_if_stale(&mut self, max_age: Duration) {
-        if self.is_available && !self.has_fresh_data(max_age) {
-            self.is_available = false;
+        if matches!(self.capture, CaptureState::Streaming(_)) && !self.has_fresh_data(max_age) {
+            self.capture = CaptureState::Unavailable;
             self.rates.clear();
             self.status = "Нет новых данных трафика, последняя скорость устарела".into();
         }
@@ -182,9 +187,16 @@ impl NetworkBackend {
             {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.reset_session();
+                state.capture = CaptureState::Waiting;
                 state.status = "Windows ETW: ожидание подтверждения UAC".into();
             }
-            self.session = Some(windows::WindowsSession::start(Arc::clone(&self.state))?);
+            let session =
+                windows::WindowsSession::start(Arc::clone(&self.state)).inspect_err(|error| {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.capture = CaptureState::Unavailable;
+                    state.status = format!("Windows ETW: {error}");
+                })?;
+            self.session = Some(session);
             Ok(())
         }
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -407,7 +419,7 @@ impl LinuxSession {
         {
             let mut snapshot = state.lock().unwrap_or_else(|e| e.into_inner());
             snapshot.status = "Ожидание авторизации / первых данных NetHogs…".into();
-            snapshot.is_available = false;
+            snapshot.capture = CaptureState::Waiting;
         }
         let epoch = state.lock().unwrap_or_else(|e| e.into_inner()).epoch;
         let state_for_errors = Arc::clone(&state);
@@ -424,6 +436,9 @@ impl LinuxSession {
                     let mut snapshot = state_for_errors.lock().unwrap_or_else(|e| e.into_inner());
                     if snapshot.epoch != epoch {
                         break;
+                    }
+                    if snapshot.waiting_for_data() {
+                        snapshot.capture = CaptureState::Unavailable;
                     }
                     snapshot.status = format!("NetHogs: {message}");
                 }
@@ -501,7 +516,7 @@ fn read_trace(output: impl std::io::BufRead, state: Arc<Mutex<NetworkSample>>, e
     if snapshot.epoch != epoch {
         return;
     }
-    snapshot.is_available = false;
+    snapshot.capture = CaptureState::Unavailable;
     snapshot.rates.clear();
     if !snapshot.status.starts_with("NetHogs:") {
         snapshot.status = "NetHogs завершился. Выключите и включите сбор трафика.".into();
@@ -510,13 +525,33 @@ fn read_trace(output: impl std::io::BufRead, state: Arc<Mutex<NetworkSample>>, e
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn capture_failure_message_does_not_reopen_the_waiting_state() {
+        use super::*;
+        let mut sample = NetworkSample {
+            status: "Windows ETW: ожидание подтверждения отменено".into(),
+            ..Default::default()
+        };
+        assert!(!sample.waiting_for_data());
+        sample.capture = CaptureState::Waiting;
+        sample.status = "Starting capture".into();
+        assert!(sample.waiting_for_data());
+        sample.publish_frame(HashMap::new(), 100);
+        assert!(!sample.waiting_for_data());
+        assert!(sample.has_fresh_data(MAX_FRAME_AGE));
+        sample.reset_session();
+        assert!(!sample.waiting_for_data());
+        assert!(!sample.has_fresh_data(Duration::from_secs(7)));
+        assert_eq!(sample.take_frames().len(), 1);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn old_reader_cannot_publish_or_clear_a_new_session() {
         use super::*;
         let sample = NetworkSample {
             epoch: 2,
-            is_available: true,
+            capture: CaptureState::Streaming(Instant::now()),
             status: "new session".into(),
             ..NetworkSample::default()
         };
@@ -525,7 +560,7 @@ mod tests {
         read_trace(output, Arc::clone(&state), 1);
         let sample = state.lock().unwrap();
         assert_eq!(sample.status, "new session");
-        assert!(sample.is_available);
+        assert!(sample.has_fresh_data(MAX_FRAME_AGE));
         assert!(sample.pending.is_empty());
     }
 
@@ -603,32 +638,32 @@ mod tests {
 
     #[test]
     fn read_only_availability_rejects_stale_or_missing_frames_before_collector_expiry() {
-        let mut sample = super::NetworkSample {
-            is_available: true,
-            last_frame_at: Some(std::time::Instant::now() - std::time::Duration::from_secs(20)),
+        use super::*;
+        let capture = CaptureState::Streaming(Instant::now() - Duration::from_secs(20));
+        let mut sample = NetworkSample {
+            capture,
             ..Default::default()
         };
-        assert!(!sample.has_fresh_data(std::time::Duration::from_secs(7)));
-        assert!(
-            sample.is_available,
+        assert!(!sample.has_fresh_data(MAX_FRAME_AGE));
+        assert_eq!(
+            sample.capture, capture,
             "availability check must remain read-only"
         );
-        sample.last_frame_at = None;
-        assert!(!sample.has_fresh_data(std::time::Duration::from_secs(7)));
-        sample.last_frame_at = Some(std::time::Instant::now());
-        assert!(sample.has_fresh_data(std::time::Duration::from_secs(7)));
-        sample.is_available = false;
-        assert!(!sample.has_fresh_data(std::time::Duration::from_secs(7)));
+        sample.capture = CaptureState::Waiting;
+        assert!(!sample.has_fresh_data(MAX_FRAME_AGE));
+        sample.capture = CaptureState::Streaming(Instant::now());
+        assert!(sample.has_fresh_data(MAX_FRAME_AGE));
+        sample.capture = CaptureState::Unavailable;
+        assert!(!sample.has_fresh_data(MAX_FRAME_AGE));
     }
 
     #[test]
     fn stale_network_frames_are_not_shown_as_live() {
-        use super::{NetworkRate, NetworkSample};
+        use super::{CaptureState, NetworkRate, NetworkSample};
         use std::time::{Duration, Instant};
 
         let mut sample = NetworkSample {
-            is_available: true,
-            last_frame_at: Some(Instant::now() - Duration::from_secs(20)),
+            capture: CaptureState::Streaming(Instant::now() - Duration::from_secs(20)),
             ..NetworkSample::default()
         };
         sample.rates.insert(
@@ -639,7 +674,7 @@ mod tests {
             },
         );
         sample.expire_if_stale(Duration::from_secs(6));
-        assert!(!sample.is_available);
+        assert_eq!(sample.capture, CaptureState::Unavailable);
         assert!(sample.rates.is_empty());
     }
 
