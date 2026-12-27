@@ -8,6 +8,7 @@ mod collector;
 #[cfg(any(target_os = "linux", test))]
 mod command;
 mod connections;
+mod cpu;
 mod desktop_notifications;
 mod disk;
 mod export;

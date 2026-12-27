@@ -15,11 +15,12 @@ pub(super) fn sample(batch: &mut Batch) {
             .filter(|(n, v)| !n.contains("_Total") && v.is_finite() && *v > 0.)
             .take(128)
         {
+            let cpu = name.strip_prefix("0,").unwrap_or(&name);
             batch.readings.push(ThermalReading {
                 group: ThermalGroup::Cpu,
                 id: format!("pdh:frequency:{name}"),
-                label: format!("CPU {name} · Частота"),
-                source: "PDH Processor Frequency".into(),
+                label: format!("CPU {cpu} · Частота"),
+                source: format!("PDH Processor Frequency · {name}"),
                 extra: Some((freq, "МГц")),
                 ..Default::default()
             });

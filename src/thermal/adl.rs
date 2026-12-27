@@ -123,10 +123,8 @@ impl Driver {
                 .unwrap_or_default();
             log.append(
                 &id,
-                &format!(
-                    "AMD #{} · {name} [PCI {}:{}:{}]",
-                    a.index, a.bus, a.device, a.function
-                ),
+                a.index,
+                &format!("{name} [PCI {}:{}:{}]", a.bus, a.device, a.function),
                 batch,
             );
         }
@@ -134,41 +132,61 @@ impl Driver {
     }
 }
 impl Log {
-    fn append(&self, id: &str, name: &str, batch: &mut Batch) {
+    fn append(&self, id: &str, adapter: i32, name: &str, batch: &mut Batch) {
+        // ADL_PMLOG_* describes the measured component. The adapter identifies
+        // the driver endpoint, including for the three CPU channels on APUs.
+        let source = format!("AMD ADL PMLog · AMD #{adapter} · {name}");
         for (index, label, unit) in [
             (8, "GPU Edge", "°C"),
             (9, "VRAM", "°C"),
             (27, "Hot Spot", "°C"),
+            (28, "Температура", "°C"),
             (10, "VR VDDC", "°C"),
             (11, "VR MVDD", "°C"),
             (24, "VR SoC", "°C"),
-            (32, "CPU", "°C"),
+            (32, "Температура CPU", "°C"),
             (1, "Ядро", "МГц"),
             (2, "Память", "МГц"),
             (14, "Вентилятор", "об/мин"),
             (19, "Загрузка", "%"),
             (23, "Мощность ASIC", "Вт"),
             (33, "Мощность CPU", "Вт"),
+            (34, "Частота CPU", "МГц"),
+            (16, "Напряжение SoC", "В"),
+            (21, "Напряжение GPU", "В"),
+            (22, "Напряжение VRAM", "В"),
         ] {
             let [supported, raw] = self.channels[index];
             if supported != 1
                 || raw < 0
                 || (unit == "°C" && !(1..=256).contains(&raw))
                 || (unit == "%" && raw > 100)
+                || (unit == "В" && !(1..=5000).contains(&raw))
+                || (index == 34 && !(1..=100_000).contains(&raw))
             {
                 continue;
             }
+            let cpu = matches!(index, 32..=34);
+            let value = if unit == "В" {
+                f64::from(raw) / 1000.
+            } else {
+                f64::from(raw)
+            };
             batch.readings.push(ThermalReading {
-                group: if matches!(index, 32 | 33) {
+                group: if cpu {
                     ThermalGroup::Cpu
                 } else {
                     ThermalGroup::Gpu
                 },
                 id: format!("adl:{id}:{index}"),
-                label: format!("{label} · {name}"),
-                source: "AMD ADL PMLog".into(),
-                celsius: (unit == "°C").then_some(raw as f64),
-                extra: (unit != "°C").then_some((raw as f64, unit)),
+                label: if cpu {
+                    label.into()
+                } else {
+                    format!("{label} · AMD #{adapter}")
+                },
+                source: source.clone(),
+                celsius: (unit == "°C").then_some(value),
+                extra: (unit != "°C").then_some((value, unit)),
                 gpu_load: index == 19,
                 ..Default::default()
             });
@@ -186,10 +204,55 @@ fn only_supported_plausible_channels_are_published() {
     log.channels[27] = [1, 92];
     log.channels[32] = [1, 54];
     log.channels[14] = [1, 0];
+    log.channels[16] = [1, 0];
+    log.channels[21] = [1, 65_535];
+    log.channels[22] = [0, 950];
+    log.channels[34] = [1, -1];
     let mut batch = Batch::default();
-    log.append("a", "Test", &mut batch);
+    log.append("a", 0, "Test", &mut batch);
     assert_eq!(batch.readings.len(), 3);
     assert_eq!(batch.readings[0].celsius, Some(92.));
     assert_eq!(batch.readings[1].group, ThermalGroup::Cpu);
     assert_eq!(batch.readings[2].extra, Some((0., "об/мин")));
+}
+
+#[test]
+fn cpu_readings_keep_the_adapter_in_the_source_only() {
+    let mut log = Log {
+        size: size_of::<Log>() as i32,
+        channels: [[0; 2]; 256],
+    };
+    for (channel, value) in [
+        (32, 87),
+        (33, 6),
+        (34, 3122),
+        (21, 875),
+        (22, 1075),
+        (16, 950),
+    ] {
+        log.channels[channel] = [1, value];
+    }
+    let mut batch = Batch::default();
+    log.append("a", 0, "Radeon [PCI 53:0:0]", &mut batch);
+    let get = |id: &str| batch.readings.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(get("adl:a:32").label, "Температура CPU");
+    assert_eq!(get("adl:a:33").label, "Мощность CPU");
+    assert_eq!(get("adl:a:34").extra, Some((3122., "МГц")));
+    assert!(!get("adl:a:34").per_cpu_frequency());
+    for id in ["adl:a:32", "adl:a:33", "adl:a:34"] {
+        let row = get(id);
+        assert_eq!(row.group, ThermalGroup::Cpu);
+        assert!(row.source.contains("Radeon [PCI 53:0:0]"));
+        assert!(!row.label.contains("AMD"));
+    }
+    for (id, volts) in [
+        ("adl:a:16", 0.950),
+        ("adl:a:21", 0.875),
+        ("adl:a:22", 1.075),
+    ] {
+        let row = get(id);
+        assert_eq!(row.extra, Some((volts, "В")));
+        assert_eq!(row.group, ThermalGroup::Gpu);
+        assert!(!row.label.contains("PCI"));
+    }
 }

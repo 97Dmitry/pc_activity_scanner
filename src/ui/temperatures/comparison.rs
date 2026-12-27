@@ -1,6 +1,6 @@
 use super::{
-    COLORS, Group, LINE, MUTED, PANEL, Reading, TEXT, band, cell, describe, matches_reading,
-    precision, search_field,
+    COLORS, GROUPS, Group, LINE, MUTED, PANEL, Reading, TEXT, band, cell, describe,
+    matches_reading, precision, processor, search_field,
 };
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Ui, pos2, vec2};
 
@@ -10,11 +10,16 @@ struct Channel {
     label: String,
     source: String,
     group: Group,
+    core: Option<crate::cpu::CoreId>,
 }
 
 impl Channel {
     fn matches(&self, r: &Reading) -> bool {
-        self.id == r.id && self.label == r.label && self.source == r.source && self.group == r.group
+        self.id == r.id
+            && self.label == r.label
+            && self.source == r.source
+            && self.group == r.group
+            && self.core == r.core
     }
 }
 
@@ -72,6 +77,7 @@ impl Comparison {
                 label: r.label.clone(),
                 source: r.source.clone(),
                 group: r.group,
+                core: r.core,
             });
         }
     }
@@ -102,7 +108,13 @@ impl Comparison {
         self.open = true;
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, rows: &[&Reading], units: &[&'static str]) {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        rows: &[&Reading],
+        units: &[&'static str],
+        brand: &str,
+    ) {
         ui.horizontal_wrapped(|ui| {
             for &unit in units {
                 if ui.selectable_label(self.unit == unit, unit).clicked() && unit != self.unit {
@@ -179,11 +191,11 @@ impl Comparison {
             }
         }
         if units.contains(&self.unit) {
-            self.options(ui, rows);
+            self.options(ui, rows, brand);
         }
     }
 
-    fn options(&mut self, ui: &mut Ui, rows: &[&Reading]) {
+    fn options(&mut self, ui: &mut Ui, rows: &[&Reading], brand: &str) {
         let count = self.selected.iter().flatten().count();
         let reset = ui
             .horizontal(|ui| {
@@ -197,7 +209,9 @@ impl Comparison {
             .iter()
             .copied()
             .filter(|r| {
-                eligible(r, self.unit) && self.index(r).is_none() && matches_reading(&query, r)
+                eligible(r, self.unit)
+                    && self.index(r).is_none()
+                    && matches_reading(&query, r, brand)
             })
             .collect();
         if choices.is_empty() {
@@ -222,13 +236,21 @@ impl Comparison {
                     let (rect, response) = ui.allocate_exact_size(vec2(width, 34.), Sense::hover());
                     let mut name = rect;
                     name.max.x = rect.left() + rect.width() * 0.45;
-                    let mut source = rect.with_min_x(name.right() + 12.);
-                    source.max.x -= 112.;
+                    let mut device = rect.with_min_x(name.right() + 12.);
+                    device.max.x -= 112.;
+                    let component = if r.group == Group::Cpu && !brand.is_empty() {
+                        processor::short_brand(brand)
+                    } else {
+                        GROUPS
+                            .iter()
+                            .find(|(group, _)| *group == r.group)
+                            .map_or("", |(_, title)| *title)
+                    };
                     cell(ui, name, &r.label, false, 15., TEXT);
-                    cell(ui, source, &r.source, false, 14., MUTED);
+                    cell(ui, device, component, false, 14., MUTED);
                     cell(
                         ui,
-                        rect.with_min_x(source.right() + 4.),
+                        rect.with_min_x(device.right() + 4.),
                         &value_at(r, 0),
                         true,
                         15.,
@@ -454,6 +476,13 @@ mod tests {
             },
             Reading {
                 group: Group::Zones,
+                ..a.clone()
+            },
+            Reading {
+                core: Some(crate::cpu::CoreId {
+                    package: 0,
+                    number: 1,
+                }),
                 ..a.clone()
             },
             Reading {
