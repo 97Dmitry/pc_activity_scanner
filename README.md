@@ -3,13 +3,13 @@
 Монитор системных ресурсов для Windows и Linux. Показывает нагрузку по процессам
 в реальном времени и сохраняет до семи дней истории для сравнения приложений.
 
-**[Windows 11 x64 (.exe)](https://github.com/97Dmitry/pc_activity_scanner/releases/download/v0.9.1/pc_activity_scanner-v0.9.1-windows-x86_64.exe)** ·
-**[Linux x86_64](https://github.com/97Dmitry/pc_activity_scanner/releases/download/v0.9.1/pc_activity_scanner-v0.9.1-linux-x86_64)** ·
-[Релиз v0.9.1 и SHA-256](https://github.com/97Dmitry/pc_activity_scanner/releases/tag/v0.9.1)
+**[Windows 11 x64 (.exe)](https://github.com/97Dmitry/pc_activity_scanner/releases/download/v0.9.2/pc_activity_scanner-v0.9.2-windows-x86_64.exe)** ·
+**[Linux x86_64](https://github.com/97Dmitry/pc_activity_scanner/releases/download/v0.9.2/pc_activity_scanner-v0.9.2-linux-x86_64)** ·
+[Релиз v0.9.2 и SHA-256](https://github.com/97Dmitry/pc_activity_scanner/releases/tag/v0.9.2)
 
 ![PC Activity Scanner — обзор нагрузки и активных процессов](docs/images/overview.png)
 
-## Возможности v0.9.1
+## Возможности v0.9.2
 
 - **Обзор.** Наведите указатель на график за последнюю минуту, чтобы увидеть
   время, значение и лидеров в момент замера. Нажмите на точку для разбора
@@ -30,6 +30,14 @@
 - **Уведомления.** Порог и длительность нагрузки для каждого правила, журнал
   событий и системные уведомления.
 - **Экспорт.** Текущая таблица процессов и история за выбранный период в CSV.
+
+## Датчики процессора
+
+На вкладке **«Датчики»** рядом с моделью процессора видны основные показания.
+Откройте **«Ядра и датчики»**, чтобы посмотреть загрузку и частоты по ядрам.
+Наведите указатель на ядро, чтобы увидеть его потоки, или на показание,
+чтобы узнать источник. Температуры отдельных ядер и напряжения доступны
+только при поддержке [установленных драйверов](docs/THERMAL_SOURCES.md).
 
 ## Платформы и требования
 
