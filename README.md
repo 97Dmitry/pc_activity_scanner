@@ -3,13 +3,13 @@
 Монитор системных ресурсов для Windows и Linux. Показывает нагрузку по процессам
 в реальном времени и сохраняет до семи дней истории для сравнения приложений.
 
-**[Windows 11 x64 (.exe)](https://github.com/97Dmitry/pc_activity_scanner/releases/download/v0.8.3/pc_activity_scanner-v0.8.3-windows-x86_64.exe)** ·
-**[Linux x86_64](https://github.com/97Dmitry/pc_activity_scanner/releases/download/v0.8.3/pc_activity_scanner-v0.8.3-linux-x86_64)** ·
-[Релиз v0.8.3 и SHA-256](https://github.com/97Dmitry/pc_activity_scanner/releases/tag/v0.8.3)
+**[Windows 11 x64 (.exe)](https://github.com/97Dmitry/pc_activity_scanner/releases/download/v0.9.0/pc_activity_scanner-v0.9.0-windows-x86_64.exe)** ·
+**[Linux x86_64](https://github.com/97Dmitry/pc_activity_scanner/releases/download/v0.9.0/pc_activity_scanner-v0.9.0-linux-x86_64)** ·
+[Релиз v0.9.0 и SHA-256](https://github.com/97Dmitry/pc_activity_scanner/releases/tag/v0.9.0)
 
 ![PC Activity Scanner — обзор нагрузки и активных процессов](docs/images/overview.png)
 
-## Возможности текущей ветки
+## Возможности v0.9.0
 
 - **Обзор.** Наведите указатель на график за последнюю минуту, чтобы увидеть
   время, значение и лидеров в момент замера. Нажмите на точку для разбора
