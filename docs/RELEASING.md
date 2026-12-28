@@ -7,9 +7,10 @@ GitHub release marked Latest after Windows and Linux checks pass.
 ## Preparing a release
 
 1. In a working branch, update the package version in `Cargo.toml` and
-   `Cargo.lock`. Update the download filenames in README.
-2. Write `docs/releases/vMAJOR.MINOR.PATCH.md`: changes, which ready-to-run
-   assets to download, verification and known limitations. Do not claim manual
+   `Cargo.lock`. Keep the root `README.md` focused on the product, with
+   download links pointing to `/releases/latest`.
+2. Write `docs/releases/vMAJOR.MINOR.PATCH.md`: changes, versioned filenames
+   for each platform, verification and known limitations. Do not claim manual
    desktop tests that were not performed.
 3. Run normal Rust checks and `python -m unittest discover -s scripts -p test_release.py`.
    Release scripts require Python 3.11+ and only its standard library.
